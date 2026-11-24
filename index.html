@@ -1,0 +1,2524 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Neon Flock: bird vs. the machines. A jetpack shooter with two-player co-op, upgrade chips, nukes, daily missions and a shared Hall of Fame.">
+<meta name="theme-color" content="#141238">
+<title>Neon Flock</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23141238'/%3E%3Cpath d='M12 30 L2 24 L5 33 L0 40 L12 38 Z' fill='%23c81e3c' stroke='%231a1846' stroke-width='3' stroke-linejoin='round'/%3E%3Ccircle cx='29' cy='34' r='17' fill='%23ff4f4f' stroke='%231a1846' stroke-width='4'/%3E%3Ccircle cx='36' cy='29' r='6.5' fill='%23fff' stroke='%231a1846' stroke-width='2.5'/%3E%3Ccircle cx='38' cy='29' r='3' fill='%231a1846'/%3E%3Cpath d='M45 33 L61 38 L45 43 Z' fill='%23ffab1f' stroke='%231a1846' stroke-width='3' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Silkscreen&family=Titan+One&display=swap">
+<style>
+:root{--bg:#141238;--fg:#fff8e0;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);display:flex;align-items:center;justify-content:center;overflow:hidden;font-family:"Titan One",Impact,"Arial Black",sans-serif}
+canvas{display:block;width:min(100vw,calc((100vh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))*16/9));aspect-ratio:16/9;touch-action:none;user-select:none;-webkit-user-select:none;background:#2a7fe8}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Neon Flock game"></canvas>
+<script>
+(() => {
+"use strict";
+/* ======================================================================
+   NEON FLOCK — bird catapult + jetpack shooter.
+   A nostalgia mash-up: 16-bit pixel-art backdrops, glossy early-2000s
+   web-game sprites and menus, and chiptune sound made entirely in code.
+   SCREENS:  HOME -> (SHOP) -> CATAPULT -> FLIGHT <-> PURSUIT -> RESPAWN -> HOME
+   LEVELS:   100 levels of LVL_LEN metres, each with its own hazard recipe.
+   WEAPONS:  15, from BLASTER up to the LASER MINIGUN (see WEAPONS).
+   BOSSES:   every BOSS_EVERY-th level; 5 designs x 4 paint jobs, in growing groups.
+   SAVE:     coins, progress and settings go to Supabase under this player's random id, with localStorage as the
+             instant copy and the offline fallback. The Hall of Fame lives in Supabase's "shared" scope.
+   PAUSE:    gear icon / P / Esc -> RESUME (3-2-1 countdown), SOUND, GRAPHICS, HOME.
+   NUKES:    N or the HUD button wipes the screen. Bought in the shop, found in red bubbles, won from bosses.
+   REPLAY:   instant retry, a seeded daily challenge, goals with coin rewards, kill combos, a flag at your best run, share codes.
+   ====================================================================== */
+const W = 960, H = 540, GROUND = 480, BS = 40, TOP = 48;   // logical canvas size, ground line, block size, HUD bar height
+const LVL_LEN = 250, BOSS_EVERY = 5, MAX_LVL = 100;         // metres per level, boss cadence, last level
+const ANCHOR = { x: 150, y: 370 };                          // catapult pocket position
+const F_T = "'Titan One', Impact, 'Arial Black', sans-serif";   // chunky display face
+const F_S = "Silkscreen, Verdana, Tahoma, Arial, sans-serif";   // pixel face for tiny labels
+const INK = "#1a1846", TAU = Math.PI * 2;                        // the one outline colour
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const R = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let WRnd = Math.random;                                    // world-layout dice: seeded for the daily challenge
+const WR = (a, b) => a + WRnd() * (b - a);
+try { document.fonts.load("20px 'Titan One'"); document.fonts.load("10px Silkscreen"); } catch (e) {}
+
+/* The sprites are vector, so draw at the screen's real resolution (capped) instead of upscaling a small canvas. */
+let SC = 1, lowRes = false;                            // CALM effects also draw fewer pixels, which slow Chromebooks need most
+function fit() {
+  const r = cv.getBoundingClientRect();
+  SC = clamp((r.width || W) * Math.min(window.devicePixelRatio || 1, 2) / W, 1, lowRes ? 1.25 : 2);
+  const w = Math.round(W * SC), h = Math.round(H * SC);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+}
+fit(); addEventListener("resize", fit);
+
+/* ---------- ARSENAL: 15 weapons. A blue bubble or a beaten boss moves you one step up; the shop sets where you start. ----------
+   rate = seconds between volleys, n = shots per volley, sp = fan angle between them, par = side-by-side spacing,
+   d = damage multiplier, v = speed, k = behaviour + art, c = colour; plus life, jit(ter), pierce, bounce, blast. */
+const WEAPONS = [
+  { name: "BLASTER",         rate: .24,  n: 1, d: 1,   v: 820,  k: "bolt",    c: "#5fe8ff" },
+  { name: "DUAL LASER",      rate: .2,   n: 2, d: .75, v: 860,  k: "bolt",    c: "#8dff6a", par: 7 },
+  { name: "TRI-PLASMA",      rate: .22,  n: 3, d: .9,  v: 780,  k: "orb",     c: "#5fe8ff", sp: .18 },
+  { name: "REPEATER",        rate: .075, n: 1, d: .85, v: 900,  k: "bolt",    c: "#ffe14a", jit: .04 },
+  { name: "SCATTER SHOT",    rate: .34,  n: 6, d: .9,  v: 880,  k: "pellet",  c: "#ff9a2a", sp: .05 },
+  { name: "WAVE BEAM",       rate: .16,  n: 2, d: 1.2, v: 700,  k: "wave",    c: "#c58aff", pierce: 1 },
+  { name: "HOMING MISSILES", rate: .3,   n: 2, d: 2.6, v: 520,  k: "missile", c: "#ffffff", sp: .5, blast: 1.6, life: 2.2 },
+  { name: "RICOCHET DISCS",  rate: .2,   n: 2, d: 1.9, v: 720,  k: "disc",    c: "#5fffd0", sp: .7, bounce: 3, pierce: 1, life: 1.8 },
+  { name: "FLAK CANNON",     rate: .5,   n: 1, d: 10,  v: 700,  k: "shell",   c: "#ff7a2a", blast: 3 },
+  { name: "QUAD PLASMA",     rate: .16,  n: 4, d: 1,   v: 820,  k: "orb",     c: "#ff8ad0", sp: .09 },
+  { name: "LIGHTNING ARC",   rate: .12,  n: 1, d: 3.3, v: 0,    k: "arc",     c: "#bff4ff" },
+  { name: "RAIL GUN",        rate: .42,  n: 1, d: 13,  v: 1700, k: "rail",    c: "#bff4ff", pierce: 99 },
+  { name: "STAR SPREADER",   rate: .11,  n: 5, d: .9,  v: 840,  k: "star",    c: "#ffe14a", sp: .14 },
+  { name: "TWIN GATLING",    rate: .05,  n: 2, d: .95, v: 980,  k: "bolt",    c: "#ffb04a", par: 8, jit: .03 },
+  { name: "LASER MINIGUN",   rate: .028, n: 1, d: 1.5, v: 1150, k: "mini",    c: "#ff4a7a", jit: .035 }
+];
+const TOPW = WEAPONS.length - 1;
+
+/* ---------- STORAGE: Supabase (table public.game_storage) through its REST API, with localStorage as cache and fallback.
+   storage.get(key, shared) · storage.set(key, value, shared) · storage.delete(key, shared) · storage.list(prefix, shared)
+   shared = true uses scope "shared" (the Hall of Fame); otherwise the scope is this player's random id, kept in localStorage.
+   Every write lands in localStorage first; a write Supabase misses is queued and resent, so the game never breaks offline. ---------- */
+const SB_URL = "https://pksrlnjrhrjzljspqffq.supabase.co", SB_KEY = "sb_publishable_FhVmZj6HHa2gkoEapxLzkg_ZtYYoJ3a";
+const SB_TABLE = SB_URL + "/rest/v1/game_storage";
+const LS = {
+  get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
+  del: k => { try { localStorage.removeItem(k); } catch (e) {} }
+};
+const PLAYER = (() => {                                 // a random id for this browser: the scope of its personal data
+  let id = LS.get("neonPlayer");
+  if (!/^p_[a-z0-9]{12,40}$/.test(id || "")) {
+    let r = ""; try { r = crypto.randomUUID().replace(/-/g, ""); } catch (e) { for (let i = 0; i < 4; i++) r += Math.random().toString(36).slice(2, 10); }
+    id = "p_" + r.toLowerCase().slice(0, 32); LS.set("neonPlayer", id);
+  }
+  return id;
+})();
+const storage = (() => {
+  let bearer = true;                                   // if Supabase refuses the key as a Bearer token (401), use the apikey header alone
+  const scope = shared => shared ? "shared" : PLAYER;
+  const ck = (key, shared) => shared ? "neonShared:" + key : key === "save" ? "neonSave" : "neonMine:" + key;   // the local copy
+  const dirty = () => { try { const d = JSON.parse(LS.get("neonDirty") || "[]"); return Array.isArray(d) ? d : []; } catch (e) { return []; } };
+  const keep = d => LS.set("neonDirty", JSON.stringify(d.slice(-200)));
+  const same = (x, key, shared) => x && x.key === key && !!x.shared === !!shared;
+  const mark = (key, shared, op) => keep(dirty().filter(x => !same(x, key, shared)).concat([{ key, shared: !!shared, op }]));
+  const clear = (key, shared) => keep(dirty().filter(x => !same(x, key, shared)));
+  const where = (shared, key) => "?scope=eq." + encodeURIComponent(scope(shared)) + "&key=eq." + encodeURIComponent(key);
+  async function req(method, query, body, prefer, keepalive) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const h = { apikey: SB_KEY, "Content-Type": "application/json" };
+      if (bearer) h.Authorization = "Bearer " + SB_KEY;
+      if (prefer) h.Prefer = prefer;
+      const ctl = typeof AbortController === "function" ? new AbortController() : null, timer = ctl ? setTimeout(() => ctl.abort(), 8000) : 0;
+      try {
+        const r = await fetch(SB_TABLE + query, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body), signal: ctl ? ctl.signal : undefined, keepalive: !!keepalive, cache: "no-store" });
+        if (r.status === 401 && bearer) { bearer = false; continue; }
+        if (!r.ok) throw new Error("Supabase answered " + r.status);
+        api.online = true;
+        const t = await r.text(); return t ? JSON.parse(t) : null;
+      } catch (e) { api.online = false; throw e; }
+      finally { if (timer) clearTimeout(timer); }
+    }
+    api.online = false; throw new Error("Supabase refused the key");
+  }
+  const api = {
+    online: true,
+    async get(key, shared) {                           // the Supabase value, or this browser's copy when Supabase can't be reached
+      try { const rows = await req("GET", where(shared, key) + "&select=value"); return rows && rows[0] ? String(rows[0].value) : null; }
+      catch (e) { return LS.get(ck(key, shared)); }
+    },
+    async set(key, value, shared, keepalive) {
+      value = String(value); LS.set(ck(key, shared), value);
+      try {
+        await req("POST", "?on_conflict=scope,key", [{ scope: scope(shared), key, value, updated_at: new Date().toISOString() }], "resolution=merge-duplicates,return=minimal", keepalive);
+        clear(key, shared); return true;
+      } catch (e) { mark(key, shared, "set"); return false; }
+    },
+    async delete(key, shared) {
+      LS.del(ck(key, shared));
+      try { await req("DELETE", where(shared, key)); clear(key, shared); return true; }
+      catch (e) { mark(key, shared, "del"); return false; }
+    },
+    async list(prefix, shared) {                       // [{ key, value }] for every key that starts with prefix
+      const lk = ck("__list:" + prefix, shared);
+      try {
+        const rows = await req("GET", "?scope=eq." + encodeURIComponent(scope(shared)) + "&key=like." + encodeURIComponent(prefix + "*") + "&select=key,value&limit=1000");
+        const out = (Array.isArray(rows) ? rows : []).map(r => ({ key: String(r.key), value: String(r.value) }));
+        LS.set(lk, JSON.stringify(out)); return out;
+      } catch (e) {                                    // offline: the last list this browser saw, plus its own unsent writes
+        let out = []; try { out = JSON.parse(LS.get(lk) || "[]"); if (!Array.isArray(out)) out = []; } catch (er) { out = []; }
+        for (const d of dirty()) if (!!d.shared === !!shared && String(d.key).startsWith(prefix)) {
+          out = out.filter(o => o.key !== d.key);
+          const v = LS.get(ck(d.key, shared)); if (d.op === "set" && v !== null) out.push({ key: d.key, value: v });
+        }
+        return out;
+      }
+    },
+    async flush() {                                    // resend whatever Supabase missed
+      for (const d of dirty()) {
+        if (d.op === "del") await api.delete(d.key, d.shared);
+        else { const v = LS.get(ck(d.key, d.shared)); if (v !== null) await api.set(d.key, v, d.shared); else clear(d.key, d.shared); }
+        if (!api.online) break;
+      }
+    }
+  };
+  return api;
+})();
+
+/* ---------- SAVE DATA + SHOP CATALOGUE ---------- */
+const COSTS = [50, 100, 200, 350, 500];                                               // jetpack / firing speed, level 1..5
+const WCOST = [40, 60, 80, 110, 140, 180, 220, 270, 320, 380, 450, 520, 600, 700];    // price of the next starting weapon
+const UPS = [
+  { k: "jet", name: "JETPACK", max: 5, icon: "flame", pal: ["#ffd08a", "#e8601f"], cost: l => COSTS[l], desc: () => "STRONGER THRUST, LONGER TURBO" },
+  { k: "wpn", name: "WEAPONS", max: TOPW, icon: "star", pal: ["#ffb0b0", "#d0243f"], cost: l => WCOST[l], desc: l => l < TOPW ? "NEXT: " + WEAPONS[l + 1].name + ", +1 HARDNESS" : "YOU OWN THE WHOLE ARSENAL" },
+  { k: "rate", name: "FIRING SPEED", max: 5, icon: "chev", pal: ["#b0e0ff", "#1f6fe0"], cost: l => COSTS[l], desc: () => "SHOOTS 8% FASTER, +1 HARDNESS" },
+  { k: "nuke", name: "NUKES", max: 3, icon: "nuke", pal: ["#ffd0a0", "#e0243f"], cost: l => [120, 260, 450][l],
+    desc: l => l < 3 ? "START EVERY RUN WITH " + (l + 1) + (l ? " NUKES" : " NUKE") + " (PRESS N)" : "3 NUKES EVERY RUN. PRESS N TO FIRE" }
+];
+const SKINS = [
+  { name: "CHERRY", body: "#ff4f4f", shade: "#d42a3a", belly: "#ffe6d4", crest: "#c81e3c", cost: 0 },
+  { name: "SKY", body: "#4db2ff", shade: "#2a86e0", belly: "#e8f6ff", crest: "#1f6fd0", cost: 150 },
+  { name: "LEMON", body: "#ffe14a", shade: "#f0b01f", belly: "#fff8d0", crest: "#e09a00", cost: 150 },
+  { name: "MINT", body: "#5fe89a", shade: "#2fc070", belly: "#e6fff0", crest: "#1fa05a", cost: 250 },
+  { name: "GRAPE", body: "#b47aff", shade: "#8a4ae0", belly: "#f2e6ff", crest: "#6a2fd0", cost: 250 },
+  { name: "CHROME", body: "#e3ebf7", shade: "#a9b6cc", belly: "#ffffff", crest: "#7d8aa6", cost: 400 },
+  { name: "TOXIC", body: "#a6ff3a", shade: "#5fcf1f", belly: "#f0ffd0", crest: "#2a8a1f", cost: 0, ach: "overkill" },   // goal rewards, not for sale
+  { name: "NIGHT", body: "#4a4aa8", shade: "#2e2e78", belly: "#d6d6ff", crest: "#ff3da0", cost: 0, ach: "lvl25" }
+];
+const save = { coins: 0, best: 0, top: 1, jet: 0, wpn: 0, start: 0, rate: 0, nuke: 0, skins: [0], skin: 0, skin2: 1, mute: false, low: false,
+               st: { k: 0, b: 0, n: 0 }, ach: [], dDay: "", dBest: 0, dRuns: 0, gift: "", bestDist: 0, ini: "", runs: [],
+               ms: { d: "", p: [0, 0, 0], done: [0, 0, 0] }, fxSet: false };   // wpn = best gun owned, start = gun picked to start with
+try {
+  const s = JSON.parse(LS.get("neonSave") || "null");
+  if (s && typeof s === "object") { Object.assign(save, s); if (s.wpn === undefined && s.dmg) save.wpn = s.dmg; }   // old damage levels become weapons
+  if (!save.best) save.best = +LS.get("neonBest") || 0;
+  if (!s || !("low" in s)) save.low = matchMedia("(prefers-reduced-motion: reduce)").matches;   // calm effects by default for reduced-motion users
+} catch (e) {}
+/* Clean up a save from any source (this browser or Supabase) so a bad value can never break the game. */
+function fixSave() {
+  delete save.dmg;
+  save.coins = Math.max(0, Math.floor(+save.coins || 0)); save.best = Math.max(0, Math.floor(+save.best || 0));
+  save.top = clamp(Math.floor(+save.top || 1), 1, MAX_LVL); save.mute = !!save.mute;
+  for (const u of UPS) save[u.k] = clamp(Math.floor(+save[u.k] || 0), 0, u.max);
+  save.start = clamp(Math.floor(+save.start || 0), 0, save.wpn);
+  if (!Array.isArray(save.skins)) save.skins = [0];
+  save.skins = save.skins.filter(i => SKINS[i]); if (!save.skins.includes(0)) save.skins.unshift(0);
+  if (!save.st || typeof save.st !== "object") save.st = {};
+  for (const k of ["k", "b", "n"]) save.st[k] = Math.max(0, Math.floor(+save.st[k] || 0));
+  if (!Array.isArray(save.ach)) save.ach = [];
+  save.ach = save.ach.filter(a => typeof a === "string");
+  save.ini = typeof save.ini === "string" && /^[A-Z0-9]{3}$/.test(save.ini) ? save.ini : "";
+  save.runs = (Array.isArray(save.runs) ? save.runs : []).filter(r => r && typeof r === "object").map(r => ({ s: Math.max(0, Math.floor(+r.s || 0)), l: Math.max(1, Math.floor(+r.l || 1)), d: String(r.d || "").slice(0, 10), m: r.m ? 1 : 0, c: r.c ? 1 : 0 })).slice(0, 10);
+  if (!save.ms || typeof save.ms !== "object" || !Array.isArray(save.ms.p) || !Array.isArray(save.ms.done) || save.ms.p.length !== 3 || save.ms.done.length !== 3) save.ms = { d: "", p: [0, 0, 0], done: [0, 0, 0] };
+  save.ms.p = save.ms.p.map(v => Math.max(0, +v || 0)); save.ms.done = save.ms.done.map(v => v ? 1 : 0); save.ms.d = String(save.ms.d || "");
+  save.low = !!save.low; lowRes = save.low; fit(); save.dBest = Math.max(0, Math.floor(+save.dBest || 0)); save.dRuns = Math.max(0, Math.floor(+save.dRuns || 0)); save.bestDist = Math.max(0, +save.bestDist || 0);
+  if (!SKINS[save.skin] || !save.skins.includes(save.skin)) save.skin = 0;
+  save.skin2 = Math.floor(+save.skin2 || 0); save.fxSet = !!save.fxSet; save.gift = String(save.gift || ""); save.dDay = String(save.dDay || ""); save.t = Math.max(0, +save.t || 0);
+}
+fixSave();
+/* Every change saves to this browser at once and to Supabase a moment later (a burst of changes becomes one write). */
+let saveT = 0;
+const store = () => {
+  save.t = Date.now(); const v = JSON.stringify(save); LS.set("neonSave", v);
+  clearTimeout(saveT); saveT = setTimeout(() => { saveT = 0; storage.set("save", v); }, 1200);
+};
+const flushSave = () => { if (saveT) { clearTimeout(saveT); saveT = 0; storage.set("save", JSON.stringify(save), false, true); } };
+addEventListener("pagehide", flushSave);
+(async () => {                                         // adopt a newer copy of this player's save from Supabase, or send ours up
+  const v = await storage.get("save"); let r = null;
+  try { r = v ? JSON.parse(v) : null; } catch (e) {}
+  if (r && typeof r === "object" && (+r.t || 0) > (+save.t || 0)) { Object.assign(save, r); fixSave(); LS.set("neonSave", JSON.stringify(save)); }
+  else if (!r || (+r.t || 0) < (+save.t || 0)) await storage.set("save", JSON.stringify(save));
+  storage.flush();
+})();
+function buyUp(u) { const l = save[u.k]; if (l < u.max && save.coins >= u.cost(l)) { save.coins -= u.cost(l); save[u.k]++; if (u.k === "wpn") save.start = save.wpn; store(); sfx.buy(); } else sfx.no(); }
+function pickStart(j) { if (j <= save.wpn) { save.start = j; store(); sfx.click(); } else sfx.no(); }   // tap an owned bar in the shop
+let shopP = 1;                                        // whose skin the shop row sets: player 1 or player 2
+function pickSkin(i, p2) {
+  if (!save.skins.includes(i)) {
+    if (SKINS[i].ach || save.coins < SKINS[i].cost) { sfx.no(); return; }
+    save.coins -= SKINS[i].cost; save.skins.push(i); sfx.buy();
+  } else sfx.click();
+  if (p2) save.skin2 = i; else save.skin = i;
+  store();
+}
+
+/* ---------- SOUND: all synthesised in code (square, triangle, noise) — there are no audio files ---------- */
+let AC = null, master = null, noiseBuf = null, nextT = 0, mstep = 0;
+function audio() {                                    // browsers only allow this from a click or key press
+  const A = window.AudioContext || window.webkitAudioContext; if (!A) return;
+  if (!AC) {
+    try { AC = new A(); } catch (e) { return; }
+    master = AC.createGain(); master.gain.value = save.mute ? 0 : .5; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  if (AC.state === "suspended") AC.resume();
+}
+function tone(f, dur, type = "square", vol = .06, f2 = 0, when = 0) {
+  if (!AC || save.mute || AC.state !== "running") return;
+  const t = AC.currentTime + when, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0008, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + .03);
+}
+function hiss(dur, vol = .1, f = 1500, f2 = 0, when = 0) {   // filtered noise: explosions, drums, whooshes
+  if (!AC || save.mute || AC.state !== "running") return;
+  const t = AC.currentTime + when, s = AC.createBufferSource(), fl = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = noiseBuf; fl.type = "lowpass"; fl.frequency.setValueAtTime(f, t); if (f2) fl.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0008, t + dur);
+  s.connect(fl); fl.connect(g); g.connect(master); s.start(t); s.stop(t + dur + .03);
+}
+const NOTE = n => 440 * Math.pow(2, (n - 69) / 12);     // MIDI note number -> Hz
+const jingle = (notes, step, vol = .06, type = "square") => notes.forEach((n, i) => n && tone(NOTE(n), step * 1.7, type, vol, 0, i * step));
+const gate = (() => { const last = {}; return (k, ms) => { const t = performance.now(); if (t - (last[k] || 0) < ms) return false; last[k] = t; return true; }; })();
+let coinN = 0, coinAt = 0;
+const sfx = {
+  click: () => tone(660, .05, "square", .045),
+  no: () => tone(110, .15, "sawtooth", .06),
+  buy: () => jingle([76, 83, 88], .07),
+  shoot(w) {                                           // one voice per weapon family, rate-limited so fast guns purr instead of scream
+    const k = w.k; if (!gate("s", k === "mini" ? 42 : 68)) return;
+    if (k === "mini") tone(480, .045, "sawtooth", .028, 190);
+    else if (k === "pellet") hiss(.12, .07, 3200, 500);
+    else if (k === "missile") hiss(.22, .045, 700, 2600);
+    else if (k === "shell") { tone(150, .2, "square", .06, 55); hiss(.1, .05, 1200, 300); }
+    else if (k === "rail") { tone(1900, .28, "sawtooth", .045, 180); hiss(.08, .04, 6000, 1500); }
+    else if (k === "arc") hiss(.05, .045, 7000, 2500);
+    else if (k === "disc") tone(1250, .08, "triangle", .04, 720);
+    else if (k === "wave") tone(520, .12, "sine", .05, 940);
+    else if (k === "orb" || k === "star") tone(640, .09, "triangle", .045, 260);
+    else tone(940, .065, "square", .022, 300);
+  },
+  coin() {                                             // each coin in a streak rings one semitone higher
+    const t = performance.now(); coinN = t - coinAt < 600 ? Math.min(coinN + 1, 12) : 0; coinAt = t;
+    tone(NOTE(83 + coinN), .08, "square", .045); tone(NOTE(88 + coinN), .14, "square", .045, 0, .06);
+  },
+  power: () => jingle([72, 76, 79, 84], .06),
+  weapon: () => jingle([72, 79, 84, 88, 91], .07, .07),
+  turbo: () => tone(200, .5, "sawtooth", .05, 1200),
+  hurt: () => { tone(220, .26, "sawtooth", .09, 70); hiss(.2, .1, 900, 200); },
+  boom: big => { if (big || gate("b", 60)) hiss(big ? 1 : .28, big ? .24 : .13, big ? 900 : 1400, 80); },
+  crack: () => { if (gate("c", 50)) hiss(.07, .05, 2600, 600); },
+  launch: () => tone(180, .32, "square", .06, 900),
+  level: () => jingle([79, 84, 88, 91], .08, .07),
+  warn: () => { for (let i = 0; i < 3; i++) { tone(440, .16, "sawtooth", .06, 0, i * .34); tone(330, .16, "sawtooth", .06, 0, i * .34 + .17); } },
+  ambush: () => { if (gate("a", 200)) tone(300, .2, "square", .05, 150); },
+  beep: hi => tone(hi ? 990 : 660, hi ? .3 : .12, "square", .06),
+  over: () => jingle([76, 72, 69, 65, 64], .17, .07),
+  nuke: () => { tone(160, 1.6, "sine", .22, 28); tone(80, 1.2, "square", .08, 30); hiss(2.2, .32, 2400, 60); hiss(.5, .2, 8000, 800); },
+  goal: () => jingle([72, 76, 79, 84, 79, 84, 88], .07, .06)
+};
+/* Chiptune loop: 8 bars over C G Am F | F G Em Am. Square lead, bouncing triangle bass, noise drums.
+   Menus play it slower and without drums; boss fights play it faster and a tone lower. */
+const BASS = [36, 43, 45, 41, 41, 43, 40, 45, 45, 41, 43, 36, 41, 43, 45, 43];   // A section, then a B section
+const LEAD = [
+  [76, 0, 79, 0, 84, 0, 79, 0, 76, 0, 79, 0, 84, 0, 83, 0], [86, 0, 83, 0, 79, 0, 83, 0, 86, 0, 0, 0, 83, 0, 79, 0],
+  [84, 0, 81, 0, 76, 0, 81, 0, 84, 0, 88, 0, 86, 0, 84, 0], [81, 0, 0, 0, 84, 0, 0, 0, 77, 0, 79, 0, 81, 0, 0, 0],
+  [81, 0, 84, 0, 89, 0, 84, 0, 81, 0, 84, 0, 89, 0, 88, 0], [86, 0, 83, 0, 79, 0, 83, 0, 86, 0, 91, 0, 89, 0, 86, 0],
+  [88, 0, 0, 0, 83, 0, 0, 0, 79, 0, 83, 0, 88, 0, 0, 0], [84, 0, 83, 0, 81, 0, 0, 0, 76, 0, 81, 0, 84, 0, 88, 0],
+  [81, 0, 79, 0, 76, 0, 0, 0, 72, 0, 76, 0, 79, 0, 81, 0], [77, 0, 0, 0, 81, 0, 79, 0, 77, 0, 76, 0, 74, 0, 0, 0],
+  [79, 0, 74, 0, 79, 0, 83, 0, 86, 0, 0, 0, 83, 0, 79, 0], [84, 0, 0, 0, 79, 0, 76, 0, 72, 0, 76, 0, 79, 0, 84, 0],
+  [81, 0, 77, 0, 81, 0, 84, 0, 89, 0, 0, 0, 88, 0, 84, 0], [86, 0, 83, 0, 79, 0, 0, 0, 83, 0, 86, 0, 91, 0, 0, 0],
+  [88, 0, 84, 0, 81, 0, 84, 0, 88, 0, 0, 0, 86, 0, 84, 0], [83, 0, 79, 0, 74, 0, 79, 0, 83, 0, 86, 0, 0, 0, 0, 0]
+];
+function music() {                                    // called every frame; schedules notes a little ahead of the audio clock
+  if (!AC || save.mute || AC.state !== "running") return;
+  if (nextT < AC.currentTime) nextT = AC.currentTime + .05;
+  const menu = !flying() || G.paused || !!G.draft, boss = !menu && !!G.boss, spb = boss ? .1 : menu ? .135 : .115, tr = boss ? -2 : 0;
+  while (nextT < AC.currentTime + .2) {                // book notes a little further ahead so a busy frame never glitches the music
+    const bar = (mstep >> 4) % 16, s = mstep & 15, when = nextT - AC.currentTime, n = LEAD[bar][s];
+    if (n) tone(NOTE(n - 12 + tr), spb * 1.7, "square", menu ? .02 : .03, 0, when);
+    if (s % 2 === 0) tone(NOTE(BASS[bar] + 12 + tr + [0, 12, 7, 12][(s >> 1) & 3]), spb * 1.8, "triangle", menu ? .07 : .1, 0, when);
+    if (!menu) { if (s % 8 === 0) tone(120, .12, "sine", .16, 40, when); if (s % 8 === 4) hiss(.09, .07, 5000, 1500, when); if (s % 2 === 0) hiss(.03, .022, 9000, 7000, when); }
+    mstep++; nextT += spb;
+  }
+}
+/* ---------- DAILY CHALLENGE: one seeded map per calendar day, the same for everyone ---------- */
+const today = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
+const daySeed = () => { let h = 2166136261; for (const ch of today()) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); return h >>> 0; };
+const dailyBest = () => save.dDay === today() ? save.dBest : 0;
+/* ---------- GOALS: one-time achievements that pay coins; two of them unlock skins ---------- */
+const ACH = [
+  { id: "bots25",   name: "SCRAP COLLECTOR", desc: "DESTROY 25 ROBOTS",               r: 30,  ok: () => save.st.k >= 25 },
+  { id: "nuke1",    name: "BIG RED BUTTON",  desc: "SET OFF A NUKE",                  r: 40,  ok: () => save.st.n >= 1 },
+  { id: "boss1",    name: "BOSS BREAKER",    desc: "BEAT A BOSS",                     r: 60,  ok: () => save.st.b >= 1 },
+  { id: "daily",    name: "DAILY RUNNER",    desc: "FINISH A DAILY CHALLENGE",        r: 50,  ok: () => save.dRuns >= 1 },
+  { id: "combo5",   name: "ON FIRE",         desc: "REACH A x5 COMBO",                r: 80,  ok: () => G.comboMax >= 5 },
+  { id: "lvl10",    name: "DOUBLE DIGITS",   desc: "REACH LEVEL 10",                  r: 80,  ok: () => save.top >= 10 },
+  { id: "overkill", name: "OVERKILL",        desc: "WRECK 10 ENEMIES WITH ONE NUKE",  r: 120, ok: () => G.nukeBest >= 10 },
+  { id: "pure",     name: "NO SHOPPING",     desc: "LEVEL 10 FROM A BLASTER START, NO NUKES", r: 150, ok: () => G.pure && G.level >= 10 },
+  { id: "bots250",  name: "BOT BUSTER",      desc: "DESTROY 250 ROBOTS",              r: 100, ok: () => save.st.k >= 250 },
+  { id: "rich",     name: "RICH BIRD",       desc: "HOLD 1000 COINS AT ONCE",         r: 100, ok: () => save.coins >= 1000 },
+  { id: "lvl25",    name: "DEEP RUN",        desc: "REACH LEVEL 25",                  r: 200, ok: () => save.top >= 25 },
+  { id: "boss10",   name: "GIANT SLAYER",    desc: "BEAT 10 BOSSES",                  r: 200, ok: () => save.st.b >= 10 }
+];
+const toasts = [];                                    // goal pop-ups, shown one at a time
+function checkAch() {
+  for (const a of ACH) if (!save.ach.includes(a.id) && a.ok()) {
+    save.ach.push(a.id); save.coins += a.r;
+    const sk = SKINS.findIndex(s => s.ach === a.id); if (sk >= 0 && !save.skins.includes(sk)) save.skins.push(sk);
+    toasts.push({ a, sk, life: 3.4 }); sfx.goal(); store();
+  }
+}
+/* DAILY MISSIONS: three small jobs a day, the same for everyone, picked from the date. Each pays coins once; skipping a day costs nothing. */
+const MTPL = [
+  { k: "kill",  t: [30, 50, 80],    n: v => "WRECK " + v + " ROBOTS" },
+  { k: "coin",  t: [100, 200, 300], n: v => "GRAB " + v + " COINS" },
+  { k: "level", t: [4, 6, 8], abs: 1, n: v => "REACH LEVEL " + v + " IN ONE RUN" },
+  { k: "boss",  t: [1, 2, 3],       n: v => "BEAT " + v + (v > 1 ? " BOSSES" : " BOSS") },
+  { k: "nuke",  t: [1, 2, 3],       n: v => "SET OFF " + v + (v > 1 ? " NUKES" : " NUKE") },
+  { k: "combo", t: [2, 3, 4], abs: 1, n: v => "HIT A x" + v + " COMBO" },
+  { k: "chip",  t: [3, 5, 8],       n: v => "INSTALL " + v + " CHIPS" },
+  { k: "drone", t: [10, 20, 35],    n: v => "SHOOT DOWN " + v + " DRONES" },
+  { k: "daily", t: [1, 1, 1],       n: () => "FINISH THE DAILY CHALLENGE" }
+];
+let MSd = "", MS = [];
+function missions() {
+  if (MSd === today()) return MS;
+  const r = rng(daySeed() ^ 0x5bd1e995), pool = MTPL.slice(); MSd = today(); MS = [];
+  for (let i = 0; i < 3; i++) { const m = pool.splice(Math.floor(r() * pool.length), 1)[0]; MS.push({ k: m.k, abs: m.abs, v: m.t[i], text: m.n(m.t[i]), pay: [40, 60, 90][i] }); }
+  return MS;
+}
+function mission(kind, n) {
+  if (save.ms.d !== today()) save.ms = { d: today(), p: [0, 0, 0], done: [0, 0, 0] };
+  missions().forEach((m, i) => {
+    if (m.k !== kind || save.ms.done[i]) return;
+    save.ms.p[i] = m.abs ? Math.max(save.ms.p[i], n) : save.ms.p[i] + n;
+    if (save.ms.p[i] >= m.v) { save.ms.p[i] = m.v; save.ms.done[i] = 1; save.coins += m.pay; toasts.push({ ms: m, life: 3.4 }); sfx.goal(); store(); }
+  });
+}
+const msDone = () => save.ms.d === today() ? save.ms.done.filter(Boolean).length : 0;
+function claimGift() { if (save.gift === today()) return; save.gift = today(); save.coins += 40; store(); sfx.buy(); toasts.push({ gift: true, life: 2.6 }); }
+function toggleFx() { save.low = !save.low; save.fxSet = true; lowRes = save.low; fit(); store(); sfx.click(); }
+function toggleSound() { save.mute = !save.mute; store(); audio(); if (master) master.gain.value = save.mute ? 0 : .5; sfx.click(); }
+
+const input = { k1: false, k2: false, drag: false };                // keyboard thrust for players 1 and 2 (fingers and the mouse live in ptr)
+const mkBird = n => ({ n, x: 0, y: 0, vx: 0, vy: 0, shield: 100, ring: 0, inv: 0, ko: false, koT: 0, fireT: 0, aim: 0, aimS: 0, muzzle: 0, shotN: 0, smokeT: 0 });
+const bird = mkBird(1), bird2 = mkBird(2);                           // bird leads (the camera follows it); bird2 flies only in 2-player mode
+const team = () => G && G.coop ? [bird, bird2] : [bird];
+const alive = () => team().filter(b => !b.ko);
+const holding = b => { const n = b === bird ? 1 : 2; if (n === 1 ? input.k1 : input.k2) return true; for (const v of ptr.values()) if (v === n) return true; return false; };
+/* Enemies aim at the nearest bird still flying, or at a random one; both fall back to the leader. */
+function near(x, y) { let best = bird, bd = 1e9; for (const b of alive()) { const d = Math.hypot(b.x - x, b.y - y); if (d < bd) { bd = d; best = b; } } return best; }
+const anyBird = () => { const a = alive(); return a.length ? a[Math.floor(Math.random() * a.length)] : bird; };
+/* Player 2's colours: their own pick if owned and different from player 1's, otherwise a free guest colour. */
+const skin2 = () => save.skin2 !== save.skin && save.skins.includes(save.skin2) ? save.skin2 : save.skin === 1 ? 0 : 1;
+let state = "HOME", G;                                // G holds all per-run data (wiped on reset)
+let btns = [], mouse = { x: -1, y: -1 }, fadeT = 0;   // click regions registered while drawing; screen-change fade
+const flying = () => state === "FLIGHT" || state === "PURSUIT";
+const go = (s, quiet) => { state = s; fadeT = .25; if (!quiet) sfx.click(); };
+
+/* Block materials: hp decides how many shots they soak, pts is the score for smashing one, col tints the debris. */
+const MAT = { glass: { hp: 25, col: "#9fe8ff", pts: 5 }, concrete: { hp: 60, col: "#dcc9a6", pts: 10 }, metal: { hp: 140, col: "#8a9ad4", pts: 25 } };
+/* Power-up bubbles: c = flat colour (popups, particles), a/b = gradient, i = icon. Blue is the most common so the arsenal keeps moving. */
+const BUB = {
+  blue: { c: "#4db2ff", a: "#b0e0ff", b: "#1f6fe0", i: "bolt" }, green: { c: "#5fe06a", a: "#b6f8a8", b: "#1f9a4a", i: "plus" },
+  orange: { c: "#ff9a2a", a: "#ffd08a", b: "#e8601f", i: "star" }, yellow: { c: "#ffe14a", a: "#fff7b0", b: "#f0a81f", i: "chev" }
+};
+BUB.nuke = { c: "#ff4a7a", a: "#ffd0a0", b: "#e0243f", i: "nuke" };   // rare: carried, fired with N
+const POOL = ["blue", "blue", "blue", "green", "green", "green", "orange", "orange", "yellow", "yellow"];
+
+/* ---------- HAZARD RECIPES: which obstacle kinds a level uses ----------
+   Levels 1-7 introduce one new kind each. After that every level mixes two kinds
+   (three from level 50) in a rotating pattern, so neighbouring levels never match. */
+const KINDS = ["zap", "pillar", "spin", "mines", "gate", "bouncer", "rocket"];
+const NAMES = { zap: "ZAPPERS", pillar: "PILLARS", spin: "SPINNERS", mines: "MINES", gate: "LASER GATES", bouncer: "BOUNCERS", rocket: "ROCKETS" };
+function recipe(L) {
+  if (L <= 7) return L === 1 ? ["zap"] : [KINDS[L - 1], KINDS[L - 2]];
+  const a = (L * 3) % 7, off = 1 + Math.floor(L / 7) % 6, r = [KINDS[a], KINDS[(a + off) % 7]];
+  if (L >= 50) r.push(KINDS[(a + off % 6 + 1) % 7]);
+  return r;
+}
+/* The level the bird will be in when it reaches world position x (the world is generated ahead of the bird). */
+const levelAt = x => Math.min(MAX_LVL, G.level + Math.max(0, Math.floor((G.prog + (x - bird.x) / 10) / LVL_LEN)));
+/* HARDNESS: every weapon or firing-speed upgrade bought in the shop makes the machines one level tougher. */
+const hard = () => G && G.daily ? 4 : save.wpn + save.rate;   // the daily map is the same for everyone
+/* Cruise speed climbs +2 every level. */
+const cruise = () => 290 + 2 * (Math.min(G.level, MAX_LVL) - 1);
+
+/* ---------- BOSS ROSTER: 5 designs, each with its own fighting style; 4 paint jobs make 20 distinct bosses ----------
+   seq[0] is the attack loop at full health, seq[1] once the boss drops below two thirds. */
+const BOSSES = [
+  { name: "OVERSEER",   hw: 56, hh: 64, hp: 1,  seq: [["volley", "beam", "volley", "drones"], ["volley", "beam", "mines", "volley", "drones", "beam"]] },   // gunner
+  { name: "BUZZSAW",    hw: 58, hh: 58, hp: .9, seq: [["ring", "charge", "volley", "charge"], ["ring", "charge", "ring", "charge", "drones"]] },             // rams you
+  { name: "SKY BOMBER", hw: 92, hh: 36, hp: 1,  seq: [["bombs", "rockets", "bombs", "volley"], ["bombs", "rockets", "bombs", "drones", "rockets"]] },        // artillery from above
+  { name: "BASTION",    hw: 58, hh: 60, hp: .6, seq: [["spiral", "volley", "mines"], ["spiral", "ring", "mines", "drones"]] },                               // shielded; only hurt while open
+  { name: "HIVE QUEEN", hw: 62, hh: 62, hp: 1,  seq: [["wall", "drones", "wall", "volley"], ["wall", "drones", "wall", "ring", "drones"]] }                  // bullet walls + swarms
+];
+const PALS = [["#6570ac", "#2c3160", "#ff5a9a"], ["#b8664e", "#5e2b22", "#ffc23e"], ["#45987a", "#1f4c3c", "#8dff5a"], ["#8566d8", "#3b2a6e", "#5fe8ff"]];   // [hull light, hull dark, trim]
+
+/* ---------- RUN SETUP: resets the run and returns to the HOME screen (save data is kept) ---------- */
+function resetRun(daily, coop) {
+  WRnd = daily ? rng(daySeed()) : Math.random;
+  G = { cam: 0, bonus: 0, score: 0, dist: 0, genX: 900, first: true, blocks: [], robots: [], drones: [], bolts: [],
+        shots: [], bubbles: [], coins: [], zaps: [], mines: [], gates: [], rockets: [], parts: [], texts: [], arcs: [], rings: [],
+        weapon: daily ? 0 : save.start, dmgLvl: 0, turbo: 0, turboMax: 6, wFlash: 0, shake: 0, flash: 0,
+        t: 0, timer: 0, banner: 0, bannerText: "", bannerKind: "blue", air: 0, level: 1, prog: 0, boss: null, bubT: 0, zone: 0, prevZone: 0, fade: 0, won: false,
+        paused: 0, count: 0, runCoins: 0, chasers: 0, kills: 0, bossK: 0, best0: save.best,
+        daily: !!daily, coop: !!coop, dBest0: dailyBest(), nukes: daily ? 1 : save.nuke, nukeFx: null, nukeBest: 0, stop: 0, combo: 0, comboT: 0, comboMax: 1,
+        bestShown: false, bestDist0: save.bestDist, copyT: 0, copyOk: null,
+        chips: {}, chipN: 0, xp: 0, xpNeed: 6, draft: null, draftQ: [], wing: [], chain: [], windUsed: false, nukeCharge: 0,
+        slow: 0, intro: 0, zoneT: 0, beat: 0, fpsT: 0, fpsN: 0, rank: null };
+  for (const b of [bird, bird2]) Object.assign(b, { x: ANCHOR.x, y: ANCHOR.y, vx: 0, vy: 0, shield: 100, ring: 0, inv: 0, ko: false, koT: 0, fireT: 0, aim: 0, aimS: 0, muzzle: 0, shotN: 0, smokeT: 0 });
+  bird2.x = ANCHOR.x - 62; bird2.y = GROUND - 16;            // player 2 waits on the grass beside the catapult
+  input.k1 = input.k2 = input.drag = false; ptr.clear();
+  G.pure = !daily && !coop && G.weapon === 0 && G.nukes === 0;
+  go("HOME", 1);
+  G.zone = zoneNow();
+  gen();
+}
+const banner = (t, kind, d = 2.5) => { G.banner = d; G.bannerText = t; G.bannerKind = kind; };
+const zoneNow = () => G.boss ? 3 : (G.level - 1) % 3;   // 0 meadow, 1 canyon, 2 lab, 3 neon city (boss)
+
+/* ---------- PAUSE ---------- */
+function pause() {
+  if (G.paused || !(flying() || state === "CATAPULT")) return;
+  if (input.drag) { input.drag = false; bird.x = ANCHOR.x; bird.y = ANCHOR.y; }
+  G.paused = 1; input.k1 = input.k2 = false; ptr.clear(); store(); sfx.click();
+}
+function resume() { if (state === "CATAPULT") { G.paused = 0; sfx.click(); } else { G.paused = 2; G.count = 3; sfx.beep(0); } }   // 3-2-1 before the action restarts
+function goHome() { store(); sfx.click(); resetRun(); }
+/* One more try: straight back into the air, same mode, no menus. */
+function retry() { const d = G.daily, c = G.coop; resetRun(d, c); state = "CATAPULT"; fadeT = .25; takeOff(400, -340); }
+const code = () => "NF-" + (G.daily ? "D" : "") + (G.score * 7 + 1729).toString(36).toUpperCase() + "-L" + G.level;
+function share() {
+  const msg = "I scored " + G.score.toLocaleString() + " in Neon Flock" + (G.daily ? " (daily challenge " + today() + ")" : "") + ", level " + G.level + ". Beat me! " + code();
+  G.copyT = 3; G.copyOk = null; sfx.click();
+  try { navigator.clipboard.writeText(msg).then(() => { G.copyOk = true; }, () => { G.copyOk = false; }); } catch (e) { G.copyOk = false; }
+}
+
+/* ---------- HALL OF FAME: a leaderboard shared by everyone who plays (Supabase scope "shared"), plus this device's own top runs.
+   Each player keeps one row, key "hof:<player id>": initials, best score, and today's daily best. Only that browser writes it. ---------- */
+const HOF = { db: true, uid: PLAYER, top: [], day: [], mine: null, mineReady: false, queue: [], loading: true, err: "", readOnly: false, canMod: /^#admin$/i.test(location.hash),   // open the page with #admin for the remove (X) buttons
+              tab: 0, arm: null, armT: 0, writing: false, pending: null };
+let INI = null;                                        // the initials editor while open
+const BAD = "BTT BAA GVL GVD GDL GLV GVY DVN EJL EJD EDL DPL LPL TFY UJU GBH OJH OHB OHS LLL XUG QJT WBH IPF TVL KJA YYY".split(" ").map(w => w.replace(/[A-Z]/g, c => String.fromCharCode((c.charCodeAt(0) - 40) % 26 + 65)));   // initials nobody can pick (stored shifted by one letter)
+const num = v => Math.max(0, Math.min(1e9, Math.floor(+v || 0)));
+const cleanIni = v => { const s = String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3); return s.length === 3 && !BAD.includes(s) ? s : "???"; };
+const hofRow = (id, v) => { v = v && typeof v === "object" ? v : {}; return { id, i: cleanIni(v.i), s: num(v.s), l: num(v.l), c: !!v.c, d: String(v.d || ""), ds: num(v.ds), dl: num(v.dl) }; };
+/* The boards are rebuilt from every "hof:" row: at start, when the Hall of Fame opens, after each posted score, and every 25 seconds. */
+let hofBusy = false;
+async function hofSync() {
+  if (hofBusy) return; hofBusy = true;
+  try {
+    const list = await storage.list("hof:", true), rows = [];
+    for (const it of list) { let v = null; try { v = JSON.parse(it.value); } catch (e) {} if (v) rows.push(hofRow(it.key.slice(4), v)); }
+    HOF.top = rows.filter(r => r.s > 0).sort((a, b) => b.s - a.s).slice(0, 10);
+    HOF.day = rows.filter(r => r.d === today() && r.ds > 0).sort((a, b) => b.ds - a.ds).slice(0, 10);
+    HOF.loading = false; HOF.err = storage.online ? "" : "OFFLINE";
+  } finally { hofBusy = false; }
+}
+(async () => {                                         // this player's own row first (only this browser writes it), then the boards
+  let v = null; try { v = JSON.parse(await storage.get("hof:" + PLAYER, true) || "null"); } catch (e) {}
+  if (v && typeof v === "object") HOF.mine = hofRow(PLAYER, v);
+  HOF.mineReady = true; for (const r of HOF.queue.splice(0)) postScore(r);
+  await hofSync();
+})();
+setInterval(() => { if (!document.hidden) { storage.flush(); hofSync(); } }, 25000);
+addEventListener("online", () => { storage.flush(); hofSync(); });
+/* GAME OVER bookkeeping: this device's top 10, then the shared board. */
+function logRun() {
+  const r = { s: G.score, l: G.level, d: today(), m: G.daily ? 1 : 0, c: G.coop ? 1 : 0 };
+  G.run = r; save.runs.push(r); save.runs.sort((a, b) => b.s - a.s); save.runs = save.runs.slice(0, 10);
+  postScore(r);
+}
+function postScore(r) {
+  r = r || G.run; if (!r || !HOF.db || !HOF.uid || !save.ini || HOF.readOnly || r.s <= 0) return;
+  if (!HOF.mineReady) { HOF.queue.push(r); return; }   // never overwrite a best we have not read yet
+  const m = HOF.mine || { i: "", s: 0, l: 0, c: false, d: "", ds: 0, dl: 0 };
+  const doc = { i: save.ini, s: m.s, l: m.l, c: m.c, d: m.d, ds: m.ds, dl: m.dl, t: Date.now() };
+  let ch = !HOF.mine || m.i !== save.ini;
+  if (r.s > doc.s) { doc.s = r.s; doc.l = r.l; doc.c = !!r.c; ch = true; }
+  if (r.m) { if (doc.d !== r.d) { doc.d = r.d; doc.ds = 0; doc.dl = 0; } if (r.s > doc.ds) { doc.ds = r.s; doc.dl = r.l; ch = true; } }
+  if (ch) writeMine(doc);
+}
+function writeMine(doc) {                              // one write at a time; a newer row waits for the one in flight
+  HOF.mine = Object.assign({ id: HOF.uid }, doc);
+  if (HOF.writing) { HOF.pending = doc; return; }
+  HOF.writing = true;
+  storage.set("hof:" + PLAYER, JSON.stringify(doc), true).then(() => hofSync()).finally(() => { HOF.writing = false; if (HOF.pending) { const p = HOF.pending; HOF.pending = null; writeMine(p); } });
+}
+function hofRank() {
+  if (!HOF.uid) return "";
+  const d = HOF.day.findIndex(r => r.id === HOF.uid), a = HOF.top.findIndex(r => r.id === HOF.uid);
+  return [d >= 0 ? "#" + (d + 1) + " TODAY" : "", a >= 0 ? "#" + (a + 1) + " ALL-TIME" : ""].filter(Boolean).join("   ");
+}
+function modRow(id) {                                  // editors can remove a row: tap X, then X again within 3 seconds
+  if (HOF.arm === id && performance.now() - HOF.armT < 3000) { HOF.arm = null; storage.delete("hof:" + id, true).then(() => hofSync()); sfx.boom(); }
+  else { HOF.arm = id; HOF.armT = performance.now(); sfx.click(); }
+}
+/* INITIALS editor: three arcade letter slots. Type, or use the arrows; Enter saves. */
+const ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+function openIni(then) { INI = { ch: (save.ini || "AAA").split(""), pos: 0, err: "", then }; sfx.click(); }
+function cycleIni(d) { const i = ABC.indexOf(INI.ch[INI.pos]); INI.ch[INI.pos] = ABC[(i + d + ABC.length) % ABC.length]; INI.err = ""; sfx.click(); }
+function saveIni() {
+  const s = INI.ch.join("");
+  if (BAD.includes(s)) { INI.err = "PICK DIFFERENT LETTERS"; sfx.no(); return; }
+  save.ini = s; store(); sfx.buy();
+  const then = INI.then; INI = null;
+  const m = HOF.mine; if (m && m.i !== s && HOF.db && !HOF.readOnly) writeMine({ i: s, s: m.s, l: m.l, c: m.c, d: m.d, ds: m.ds, dl: m.dl, t: Date.now() });
+  if (then) then();
+}
+function iniKey(e) {
+  if (!INI) return false;
+  const k = e.key && e.key.length === 1 ? e.key.toUpperCase() : "";
+  if (/^[A-Z0-9]$/.test(k)) { INI.ch[INI.pos] = k; INI.pos = Math.min(2, INI.pos + 1); INI.err = ""; sfx.click(); }
+  else if (e.code === "Backspace") { INI.pos = Math.max(0, INI.pos - 1); sfx.click(); }
+  else if (e.code === "ArrowLeft") INI.pos = (INI.pos + 2) % 3;
+  else if (e.code === "ArrowRight") INI.pos = (INI.pos + 1) % 3;
+  else if (e.code === "ArrowUp") cycleIni(1);
+  else if (e.code === "ArrowDown") cycleIni(-1);
+  else if (e.code === "Enter") saveIni();
+  else if (e.code === "Escape") { INI = null; sfx.click(); }
+  return true;
+}
+
+/* ---------- PROCEDURAL WORLD: lairs, bubbles and obstacles are generated just beyond the right screen edge ---------- */
+function gen() {
+  if (G.boss) return;                                 // the arena stays clear during a boss fight
+  while (G.genX < G.cam + 2200) {
+    const x = G.genX, L = levelAt(x), lv = L - 1 + hard();
+    const seg = WR(1000, 1500) * Math.max(.7, 1 - lv * .01);     // lairs pack closer as levels climb
+    lair(x + WR(0, 100), lv);
+    const n = G.first ? 2 : Math.floor(WR(1, 4));
+    for (let i = 0; i < n; i++) G.bubbles.push({ x: x + 300 + WR(0, seg - 450), y: WR(100, 420), type: G.first && i === 0 ? "blue" : POOL[Math.floor(WR(0, POOL.length))], p: WR(0, 6) });
+    if (!G.first && WRnd() < .08) G.bubbles.push({ x: x + WR(300, seg - 150), y: WR(110, 410), type: "nuke", p: WR(0, 6) });   // rare nuke
+    // 1-3 coin groups in random spots and shapes (coins go into the bank for the shop)
+    for (let g = Math.floor(WR(1, 3.99)); g > 0; g--) coinGroup(x + WR(220, seg - 60), WR(120, 410));
+    // Obstacles between lairs: the kinds come from the level's recipe, the count grows slowly
+    if (!G.first) {
+      const lo = x + 420, hi = x + seg - 80, kinds = recipe(L);
+      const cnt = Math.min(1 + Math.floor(lv / 8), 4, Math.max(1, Math.floor((hi - lo) / 170)));
+      for (let i = 0; i < cnt; i++) obstacle(kinds[Math.floor(WR(0, kinds.length))], lo + (hi - lo) * (i + .5) / cnt + WR(-25, 25), lv);
+    }
+    G.first = false;
+    G.genX += seg;
+  }
+}
+/* Coin group shapes: wave, block, ring, diamond, diagonal. */
+function coinGroup(cx, cy) {
+  const s = Math.floor(WR(0, 5)), put = (dx, dy) => G.coins.push({ x: cx + dx, y: clamp(cy + dy, 84, GROUND - 30) });
+  if (s === 0) for (let k = 0; k < 7; k++) put(k * 34 - 102, Math.sin(k * .9) * 40);
+  else if (s === 1) for (let k = 0; k < 9; k++) put((k % 3 - 1) * 30, (Math.floor(k / 3) - 1) * 30);
+  else if (s === 2) for (let k = 0; k < 8; k++) put(Math.cos(k * .785) * 42, Math.sin(k * .785) * 42);
+  else if (s === 3) [[0, -2], [-1, -1], [1, -1], [-2, 0], [0, 0], [2, 0], [-1, 1], [1, 1], [0, 2]].forEach(p => put(p[0] * 26, p[1] * 26));
+  else { const d = WRnd() < .5 ? 1 : -1; for (let k = 0; k < 6; k++) put(k * 32 - 80, d * (k * 26 - 65)); }
+}
+function obstacle(k, x, lv) {
+  const t = Math.min(1.1, lv / (MAX_LVL - 1));         // 0..1 intensity across the 100 levels
+  if (k === "gate") G.gates.push({ x, w: 14, cy: WR(205, 310), amp: WR(40, 90), ph: WR(0, 6), sp: WR(1, 1.6 + t), gap: Math.max(140, 190 - lv * .5) });
+  else if (k === "pillar") G.gates.push({ x, w: 30, pillar: true, cy: WR(165, 360), amp: 0, ph: 0, sp: 0, gap: Math.max(150, 215 - lv * .6) });
+  else if (k === "mines") { const n = 2 + Math.min(3, Math.floor(lv / 25)); for (let i = 0; i < n; i++) G.mines.push({ x: x + WR(-55, 55), y: WR(100, 430), p: WR(0, 6), hp: 20 }); }
+  else if (k === "rocket") { const n = 1 + Math.floor(lv / 35); for (let i = 0; i < n; i++) G.rockets.push({ x: x + i * 130, st: 0, sp: 150 * t }); }
+  else {
+    const z = { x, y: WR(120, 400), a: WR(0, Math.PI), len: WR(90, 150) + 40 * t, spin: 0, amp: 0, col: "#5fe8ff" };
+    if (k === "spin") { z.spin = WR(1.2, 2 + t) * (WRnd() < .5 ? -1 : 1); z.col = "#ffe14a"; }
+    if (k === "bouncer") { z.a = WR(-.3, .3); z.len = WR(90, 130); z.y0 = WR(200, 320); z.amp = WR(60, 110); z.sp = WR(1.5, 2.4 + t); z.ph = WR(0, 6); z.col = "#ff8ad0"; }
+    G.zaps.push(z);
+  }
+}
+/* A lair = stacked blocks around 1-4 robots. Robot columns are roofed so they must be dug out. Tougher every level. */
+function lair(x, lv) {
+  const rn = Math.min(lv >= 30 ? 4 : 3, 1 + Math.floor(WR(0, 1 + lv * .15))), nc = rn + 2;
+  const metalP = Math.min(.5, .12 + lv * .01), hp = 30 + 5 * lv;
+  for (let c = 0; c < nc; c++) {
+    const rc = c >= 1 && c <= rn, h = Math.floor(WR(2, Math.min(7.99, 5 + lv * .1)));
+    for (let r = rc ? 1 : 0; r < h; r++) {
+      const q = WRnd(), mat = q < metalP ? "metal" : q < metalP + .35 ? "concrete" : "glass";
+      G.blocks.push({ x: x + c * BS, y: GROUND - (r + 1) * BS, mat, hp: MAT[mat].hp, max: MAT[mat].hp });
+    }
+    if (rc) G.robots.push({ x: x + c * BS + BS / 2, y: GROUND - BS / 2, hp, max: hp, lv, mode: "idle", vx: 0, vy: 0 });
+  }
+}
+
+/* ---------- LEVELS + BOSSES ---------- */
+function levelUp() {
+  G.prog = 0; save.top = Math.max(save.top, Math.min(MAX_LVL, G.level + 1)); store();
+  if (G.level >= MAX_LVL) { add(5000); if (!G.won) { G.won = true; banner("ALL 100 LEVELS CLEARED! ENDLESS MODE", "gold", 5); sfx.weapon(); } return; }
+  G.level++; add(50 * G.level); sfx.level(); mission("level", G.level);
+  const boss = G.level % BOSS_EVERY === 0;
+  banner("LEVEL " + G.level + ": " + (boss ? "BOSS AHEAD!" : recipe(G.level).map(k => NAMES[k]).join(" + ")), boss ? "red" : "blue", 3);
+}
+function startBoss() {
+  const n = G.level / BOSS_EVERY, kind = (n - 1) % BOSSES.length, tier = Math.floor((n - 1) / BOSSES.length), K = BOSSES[kind];
+  const count = Math.min(4, 1 + Math.floor(G.level / 10));   // one more boss of the same kind every ten levels (four fit on screen)
+  const hp = Math.round(2200 * (1 + .35 * (n - 1) + .07 * hard()) * K.hp * (G.coop ? 1.5 : 1) / Math.sqrt(count)), list = [];
+  for (let i = 0; i < count; i++) list.push({ n, kind, K, i, pal: PALS[(tier + i) % PALS.length], x: G.cam + 1150 + i * 120, y: 250, ox: 1150 + i * 120, oxT: [790, 660, 860, 730][i], hp, max: hp,
+             t: i * 1.7, atk: 1.5 + i * .6, k: i, beam: null, charge: null, spiral: null, open: 0, sh: 0, dying: 0, hit: 0 });
+  /* G.boss is the whole fight: the group of bosses, their shared health total and attack cooldown (5% shorter every ten levels). */
+  G.boss = { n, kind, list, max: hp * count, name: K.name + " MK " + (tier + 1) + (count > 1 ? "  x" + count : ""), cd: Math.max(.55, 1 - .05 * Math.floor(G.level / 10)) };
+  const lim = G.cam + W + 20;                         // clear everything that is not on screen yet
+  G.blocks = G.blocks.filter(b => b.x < lim); G.robots = G.robots.filter(r => r.mode === "chase" || r.x < lim);
+  G.zaps = G.zaps.filter(z => z.x < lim); G.mines = G.mines.filter(m => m.x < lim); G.gates = G.gates.filter(g => g.x < lim);
+  G.bubbles = G.bubbles.filter(b => b.x < lim); G.coins = G.coins.filter(c => c.x < lim); G.rockets = G.rockets.filter(r => r.st > 0);
+  G.bubT = 3; G.shake = 14; G.intro = 2.8; sfx.warn();
+}
+const bossPhase = B => B.hp > B.max * .66 ? 0 : B.hp > B.max * .33 ? 1 : 2;
+const arrived = B => B.ox <= B.oxT + 40;              // false while a boss is still flying in
+/* Returns true if the hit landed (BASTION deflects shots while its shield is closed). */
+function hurtBoss(B, d, force) {
+  if (B.dying > 0 || !arrived(B)) return false;
+  if (B.kind === 3 && B.open <= 0 && !force) return false;   // a nuke gets through the shield
+  B.hp -= d; if (B.hit < -.1) B.hit = .05;            // brief flash, rate-limited so the paint job stays visible
+  if (B.hp <= 0) {
+    B.hp = 0; B.dying = 1.8; B.beam = B.charge = B.spiral = null;
+    if (G.boss.list.every(u => u.dying > 0)) { G.bolts = []; G.drones = []; G.rockets = []; }   // last one down: clear the air
+  }
+  return true;
+}
+const bossDmg = () => 8 + Math.min(8, (G.level - 1 + hard()) * .2);
+const bossOrb = (B, an, sp) => G.bolts.push({ x: B.x - B.K.hw, y: B.y, vx: Math.cos(an) * sp + bird.vx, vy: Math.sin(an) * sp, life: 3.5, dmg: bossDmg(), orb: true });
+function bossAttack(B, a, ph) {
+  const lv = G.level - 1 + hard(), F = G.boss, tb = anyBird();     // each attack picks a bird to aim at
+  if (a === "volley") {                               // aimed fan of orbs
+    const n = 3 + ph * 2, base = Math.atan2(tb.y - B.y, tb.x - (B.x - B.K.hw));
+    for (let i = 0; i < n; i++) bossOrb(B, base + (i - (n - 1) / 2) * .16, 400);
+    burst(B.x - B.K.hw, B.y, 8, "#ff7aa8", 160, .3, 3, 0);
+  } else if (a === "ring") { const n = 10 + ph * 3; for (let i = 0; i < n; i++) bossOrb(B, i / n * 6.283 + B.t, 300); }   // burst in all directions
+  else if (a === "beam") B.beam = { t: 0, tb };       // track, lock, fire across the screen
+  else if (a === "charge") B.charge = { t: 0, tb };   // line up with a bird, then ram across the screen
+  else if (a === "drones") for (let i = 0; i <= ph; i++) G.drones.push({ x: B.x - 50, y: B.y + (i - ph / 2) * 60, vx: bird.vx - 200, vy: 0, hp: 10 + lv, life: 6 });
+  else if (a === "mines") for (let i = 0; i < 3 + ph; i++) G.mines.push({ x: B.x + 90 + i * 80, y: R(90, 430), p: R(0, 6), hp: 20 });
+  else if (a === "bombs") {                           // lobbed bombs that arc down onto a bird's position
+    for (let i = 0; i < 2 + ph; i++) { const T = 1.1 + i * .35; G.bolts.push({ x: B.x, y: B.y + 20, vx: (tb.x - B.x) / T + bird.vx, vy: (tb.y - B.y - 20) / T - 350 * T, g: 700, life: 4, dmg: bossDmg() + 4, bomb: true }); }
+  } else if (a === "rockets") for (let i = 0; i <= Math.min(2, ph); i++) G.rockets.push({ x: 0, st: 1, t: 1.1 + i * .5, y: tb.y, sp: 60, tb });
+  else if (a === "wall") {                            // wall of orbs with one gap to fly through
+    if (G.t - (F.wallT || -9) > 1.2) { F.wallY = R(140, 400); F.wallT = G.t; }   // walls fired close together share one gap
+    const gy = F.wallY, gap = 150 - ph * 10;
+    for (let y = 72; y <= GROUND - 14; y += 32) if (Math.abs(y - gy) > gap / 2) G.bolts.push({ x: G.cam + W + 20, y, vx: bird.vx - 250, vy: 0, life: 5, dmg: bossDmg(), orb: true });
+  } else if (a === "spiral") { B.spiral = { t: 1.6, n: 0 }; B.open = 2.4; }   // shield opens while the stream sweeps
+}
+/* The fight: update every boss in the group, pay out when the last one falls, and drop supply bubbles meanwhile. */
+function updBoss(dt) {
+  const F = G.boss;
+  for (const B of F.list) updUnit(B, dt);
+  F.list = F.list.filter(B => !B.gone);
+  if (!F.list.length) {                               // every boss in the group is down: points, coins, shield and the next weapon
+    const pts = 2000 * F.n; add(pts); earn(50); G.bossK++; popup(bird.x + 250, bird.y - 34, "BOSS DOWN +" + pts, "#ffe14a"); popup(bird.x + 250, bird.y - 6, "+50 COINS", "#ffd23e");
+    for (const b of team()) { if (b.ko) revive(b); b.shield = Math.min(100, b.shield + 50); b.ring = 2.5; }
+    weaponUp(bird.x + 250, bird.y + 22); G.nukes = Math.min(5, G.nukes + 1); popup(bird.x + 250, bird.y + 50, "+1 NUKE", "#ff9ab0");
+    save.st.b++; mission("boss", 1); G.stop = .15; G.slow = 1.1; queueDraft("boss");
+    G.boss = null; G.genX = G.cam + 1300; levelUp(); return;
+  }
+  G.bubT -= dt;                                       // supply drops so a weak loadout can still win
+  if (G.bubT <= 0) { G.bubT = 4.5; G.bubbles.push({ x: G.cam + W + 40, y: R(110, 410), type: ["green", "green", "blue", "orange"][Math.floor(R(0, 4))], p: R(0, 6) }); }
+}
+/* One boss: hovers ahead of the bird and loops through its own attack list. Three phases by health. */
+function updUnit(B, dt) {
+  B.t += dt; B.hit -= dt; B.open -= dt; B.sh += ((B.open > 0 ? 1 : 0) - B.sh) * Math.min(1, dt * 8);
+  if (!B.charge || B.charge.t < .8) B.ox += (B.oxT - B.ox) * Math.min(1, dt * 1.5);
+  B.x = G.cam + B.ox;
+  if (B.dying > 0) {
+    B.dying -= dt; B.y += 45 * dt; G.shake = Math.max(G.shake, 8);
+    if (Math.random() < dt * 20) { burst(B.x + R(-60, 60), B.y + R(-70, 70), 14, ["#ff9a2a", "#fff", "#ff5a6e"][Math.floor(R(0, 3))], 300, .7, 4); sfx.boom(); }
+    if (B.dying <= 0) {
+      burst(B.x, B.y, 90, "#ff9a2a", 520, 1.2, 5); burst(B.x, B.y, 50, "#fff", 380, 1, 4, 100); G.rings.push({ x: B.x, y: B.y, r: 150, life: .5, max: .5 }); G.shake = 26; B.gone = true; sfx.boom(1);
+    }
+    return;
+  }
+  const ph = bossPhase(B), m = B.beam, c = B.charge, lv = G.level - 1 + hard();
+  const home = [268 + Math.sin(B.t * (.9 + ph * .3)) * 125, 262 + Math.sin(B.t * 1.8) * Math.cos(B.t * .7) * 118, 178 + B.i * 52 + Math.sin(B.t * 1.2) * 30,
+                258 + Math.sin(B.t * .7) * 70, 262 + Math.sin(B.t * 1.3) * 118][B.kind];
+  if (m) {                                            // beam: track a bird, lock, then fire across the screen (hits anyone in the lane)
+    m.t += dt; const tb = m.tb.ko ? near(B.x, B.y) : m.tb;
+    if (m.t < .6) B.y += clamp((tb.y - B.y) * 6, -420, 420) * dt;
+    else if (m.t >= 1 && m.t < 1.6) { G.shake = Math.max(G.shake, 4 * fxK()); for (const b of alive()) if (Math.abs(b.y - B.y) < 22) hurt(b, 20 + Math.min(10, lv * .2)); }
+    else if (m.t >= 1.6) B.beam = null;
+  } else if (c) {                                     // charge: line up, shake, then ram across and fly back in
+    c.t += dt; const tb = c.tb.ko ? near(B.x, B.y) : c.tb;
+    if (c.t < .5) B.y += clamp((tb.y - B.y) * 6, -420, 420) * dt;
+    else if (c.t >= .8) {
+      B.ox -= 1250 * dt; G.shake = Math.max(G.shake, 5 * fxK());
+      for (const b of alive()) if (Math.hypot(b.x - B.x, b.y - B.y) < 66) hurt(b, 22 + Math.min(10, lv * .2));
+      if (B.ox < -170) { B.ox = 1150; B.charge = null; }
+    }
+  } else B.y += (home - B.y) * Math.min(1, dt * 2.5);
+  B.y = clamp(B.y, m || c ? 70 : 130, 400);           // may climb to the ceiling only while aiming a beam or a charge
+  if (B.spiral) {                                     // sweeping stream of orbs
+    const s = B.spiral; s.t -= dt; s.n -= dt;
+    if (s.n <= 0) { s.n = .09; bossOrb(B, Math.PI + Math.sin((1.6 - s.t) * 3.2) * .75, 330); }
+    if (s.t <= 0) B.spiral = null;
+  }
+  if (!arrived(B) || B.charge) return;                // still flying in, or busy ramming
+  B.atk -= dt;
+  if (B.atk <= 0 && !B.beam) {
+    B.atk = [1.7, 1.35, 1.05][ph] * G.boss.cd;
+    const seq = B.K.seq[ph ? 1 : 0];
+    bossAttack(B, seq[B.k++ % seq.length], ph);
+  }
+}
+
+/* ---------- INPUT: buttons first, then drag-to-launch / hold-to-thrust.
+   Solo: Space, W, Up or the mouse fly. Two players: W or Space fly player 1, Up flies player 2; on a touchscreen
+   the left half of the screen flies player 1 and the right half player 2. N nuke, P/Esc pause, M mute. ---------- */
+const pos = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; };
+const inBox = (p, b) => p.x > b.x && p.x < b.x + b.w && p.y > b.y && p.y < b.y + b.h;
+function pullBird(p) {
+  let dx = p.x - ANCHOR.x, dy = p.y - ANCHOR.y; const d = Math.hypot(dx, dy);
+  if (d > 110) { dx *= 110 / d; dy *= 110 / d; }
+  bird.x = ANCHOR.x + dx; bird.y = Math.min(ANCHOR.y + dy, GROUND - 20);
+}
+function takeOff(vx, vy) {                            // the jetpacks attach now; player 2 hops up and joins the formation
+  bird.vx = vx; bird.vy = vy; state = "FLIGHT"; bird.fireT = .3; sfx.launch();
+  if (G.coop) Object.assign(bird2, { x: bird.x - 52, y: GROUND - 30, vx, vy: -420, fireT: .45 });
+  banner(G.daily ? "DAILY CHALLENGE " + today() : G.coop ? "2 PLAYERS: GO!" : "LEVEL 1: GO!", G.daily ? "gold" : "blue", 1.6);
+}
+/* Launch: slingshot velocity is proportional to how far the bird was pulled back. */
+function launch() {
+  const dx = ANCHOR.x - bird.x, dy = ANCHOR.y - bird.y;
+  if (Math.hypot(dx, dy) < 25) { bird.x = ANCHOR.x; bird.y = ANCHOR.y; return; }   // too weak: snap back
+  takeOff(Math.max(150, dx * 6.5), dy * 6.5);
+}
+const ptr = new Map();                                // pointer id -> the player that finger or mouse flies
+cv.addEventListener("pointerdown", e => {
+  const p = pos(e); mouse = p; audio();
+  for (let i = btns.length - 1; i >= 0; i--) if (inBox(p, btns[i])) { btns[i].cb(p); return; }
+  if (state === "RESPAWN" || G.paused || G.draft || !(state === "CATAPULT" || flying())) return;
+  try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  if (state === "CATAPULT" && Math.hypot(p.x - bird.x, p.y - bird.y) < 80) { input.drag = true; pullBird(p); return; }
+  ptr.set(e.pointerId, G.coop && p.x > W / 2 ? 2 : 1);
+});
+cv.addEventListener("pointermove", e => { mouse = pos(e); if (input.drag) pullBird(mouse); });
+const up = e => { if (input.drag) { input.drag = false; launch(); } ptr.delete(e.pointerId); };
+cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up); cv.addEventListener("lostpointercapture", up);
+addEventListener("blur", () => {                       // switching windows lets go of everything, so no key or finger stays stuck
+  input.k1 = input.k2 = false; ptr.clear();
+  if (input.drag) { input.drag = false; bird.x = ANCHOR.x; bird.y = ANCHOR.y; }
+});
+cv.addEventListener("contextmenu", e => e.preventDefault());
+const thrustKey = c => G.coop ? (c === "Space" || c === "KeyW" ? 1 : c === "ArrowUp" ? 2 : 0) : (c === "Space" || c === "KeyW" || c === "ArrowUp" ? 1 : 0);
+addEventListener("keydown", e => {
+  audio();
+  if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+  if (helpKey(e) || iniKey(e) || draftKey(e)) return;               // the initials editor and the chip draft take the keyboard while open
+  if (e.code === "KeyM" && !e.repeat) { toggleSound(); return; }
+  if (e.code === "KeyN" && !e.repeat) { if (!G.paused) nuke(); return; }
+  if (state === "RESPAWN") {
+    if (e.repeat || G.timer >= 2.6) return;
+    if (e.code === "KeyH" || e.code === "Escape") goHome();
+    else if (e.code === "KeyC") share();
+    else if (e.code === "KeyR" || e.code === "Enter" || e.code === "Space") retry();
+    return;
+  }
+  if (e.code === "Escape" || e.code === "KeyP") {
+    if (state === "SHOP" || state === "GOALS" || state === "HOF") go("HOME");
+    else if (G.paused === 1) resume(); else pause();
+    return;
+  }
+  const k = thrustKey(e.code); if (!k) return;
+  if (e.repeat && !flying()) return;
+  if (G.paused) { if (G.paused === 1 && e.code === "Space") resume(); return; }
+  if (state === "HOME") { if (e.code === "Space") go("CATAPULT"); return; }
+  if (state !== "CATAPULT" && !flying()) return;      // shop, goals, hall of fame
+  if (k === 1) input.k1 = true; else input.k2 = true;
+  if (state === "CATAPULT" && e.code === "Space") { bird.x = ANCHOR.x; bird.y = ANCHOR.y; input.drag = false; takeOff(400, -340); }   // keyboard auto-launch
+});
+addEventListener("keyup", e => { const k = thrustKey(e.code); if (k === 1) input.k1 = false; else if (k === 2) input.k2 = false; });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { store(); flushSave(); pause(); } });
+
+const chip = id => G.chips[id] || 0;                  // level of an installed OVERRIDE CHIP (0 = none)
+const fxK = () => save.low ? .5 : 1;                   // CALM effects: half the shake
+/* ---------- UPGRADE CHIPS: in-run upgrades. Kills fill the CHIP meter; a full meter or a beaten boss offers three cards, pick one.
+   r = rarity (0 common, 1 rare, 2 epic); d(l) describes the chip at level l. ---------- */
+const CHIPS = [
+  { id: "over",   name: "OVERCLOCK",       max: 3, r: 0, icon: "flame",  c: "#ff9a2a", d: l => "GUNS FIRE " + 12 * l + "% FASTER" },
+  { id: "crit",   name: "CRIT CHIP",       max: 3, r: 0, icon: "star",   c: "#ffd23e", d: l => 12 * l + "% OF SHOTS HIT FOR TRIPLE DAMAGE" },
+  { id: "pierce", name: "PIERCING ROUNDS", max: 3, r: 0, icon: "arrow",  c: "#3fc8ff", d: l => "SHOTS PUNCH THROUGH " + l + " MORE TARGET" + (l > 1 ? "S" : "") },
+  { id: "blast",  name: "BLAST RADIUS",    max: 3, r: 0, icon: "burst",  c: "#ff7a2a", d: l => "EXPLOSIONS " + 35 * l + "% BIGGER AND " + 20 * l + "% STRONGER" },
+  { id: "magnet", name: "MAGNET",          max: 3, r: 0, icon: "magnet", c: "#ff5a6e", d: l => "PULLS COINS AND BUBBLES IN FROM " + [0, 120, 190, 280][l] + " PIXELS AWAY" },
+  { id: "gold",   name: "GOLD RUSH",       max: 2, r: 0, icon: "coin",   c: "#ffb01f", d: l => "EVERY COIN YOU GRAB IS WORTH " + (1 + l) },
+  { id: "regen",  name: "NANO REPAIR",     max: 3, r: 0, icon: "plus",   c: "#3fcf5a", d: l => "SHIELD REPAIRS " + l + "% EVERY SECOND" },
+  { id: "armor",  name: "ARMOR PLATING",   max: 3, r: 0, icon: "shield", c: "#6f9cff", d: l => "TAKE " + 15 * l + "% LESS DAMAGE" },
+  { id: "turbo",  name: "TURBO JETS",      max: 2, r: 0, icon: "chev",   c: "#f0c81f", d: l => "TURBO LASTS " + 50 * l + "% LONGER" },
+  { id: "split",  name: "SPLIT SHOT",      max: 2, r: 1, icon: "fan",    c: "#b47aff", d: l => "+" + l + " EXTRA SHOT" + (l > 1 ? "S" : "") + " IN EVERY VOLLEY" },
+  { id: "wing",   name: "WINGMAN DRONE",   max: 3, r: 1, icon: "drone",  c: "#2fc070", d: l => l + (l > 1 ? " LITTLE DRONES FLY" : " LITTLE DRONE FLIES") + " WITH YOU AND SHOOT" + (l > 1 ? "" : "S") },
+  { id: "chain",  name: "CHAIN REACTION",  max: 3, r: 1, icon: "bolt",   c: "#ff8a1f", d: l => "WRECKED ROBOTS BLOW UP AND HIT EVERYTHING NEARBY" + (l > 1 ? ", " + ["", "", "WIDER", "WIDEST"][l] : "") },
+  { id: "vamp",   name: "SCRAP SIPHON",    max: 2, r: 1, icon: "drop",   c: "#ff5ab4", d: l => "EVERY ROBOT YOU WRECK REPAIRS " + 2 * l + "% SHIELD" },
+  { id: "wind",   name: "SECOND WIND",     max: 1, r: 2, icon: "heart",  c: "#ff3d6e", d: () => "ONCE PER RUN, SURVIVE A KNOCKOUT WITH 50% SHIELD" },
+  { id: "core",   name: "NUKE CORE",       max: 2, r: 2, icon: "nuke",   c: "#e0243f", d: l => "+1 NUKE NOW, THEN +1 MORE EVERY " + (l > 1 ? 45 : 70) + " SECONDS" }
+];
+const FILLER = [                                       // offered once every chip is maxed out
+  { id: "cash",  name: "COIN CACHE",   max: 99, r: 0, icon: "coin", c: "#ffb01f", d: () => "+25 COINS RIGHT NOW" },
+  { id: "patch", name: "SHIELD PATCH", max: 99, r: 0, icon: "plus", c: "#3fcf5a", d: () => "REPAIR EVERY BIRD TO FULL SHIELD" },
+  { id: "spare", name: "SPARE NUKE",   max: 99, r: 1, icon: "nuke", c: "#e0243f", d: () => "+1 NUKE" }
+];
+const RAR = [{ n: "COMMON", c: ["#8fd0ff", "#2f6fe0"] }, { n: "RARE", c: ["#dcb8ff", "#7b3fe0"] }, { n: "EPIC", c: ["#fff08a", "#e8960f"] }];
+const WING = { name: "WINGMAN", k: "bolt", c: "#8dff6a", v: 880, rate: .42, d: .55 };
+function offer(src) {                                  // three different chips; rarer ones turn up less often, boss loot leans rare
+  const pool = CHIPS.filter(c => chip(c.id) < c.max), cards = [];
+  while (cards.length < 3 && pool.length) {
+    const q = Math.random(), want = q < .1 ? 2 : q < (src === "boss" ? .75 : .35) ? 1 : 0;
+    let opts = pool.filter(c => c.r === want); if (!opts.length) opts = pool;
+    const c = opts[Math.floor(Math.random() * opts.length)];
+    cards.push(c); pool.splice(pool.indexOf(c), 1);
+  }
+  for (const f of FILLER) if (cards.length < 3) cards.push(f);
+  return cards;
+}
+function queueDraft(src) { G.draftQ.push(src); }
+function gainXp(n) {
+  G.xp += n;
+  while (G.xp >= G.xpNeed) { G.xp -= G.xpNeed; G.xpNeed = Math.min(40, G.xpNeed + 4); queueDraft("xp"); }
+}
+function openDraft(src) {
+  G.draft = { src, cards: offer(src), sel: 1, t: 0 }; input.k1 = input.k2 = false; ptr.clear();
+  jingle([84, 88, 91, 96, 91, 96], .05, .05, "triangle");
+}
+function pickChip(i, key) {                          // flap taps keep coming for a moment after the cards appear, so clicks wait longer than keys
+  const D = G.draft; if (!D || D.t < (key ? .35 : .9)) return;
+  const c = D.cards[i]; if (!c) return;
+  if (c.id === "cash") earn(25);
+  else if (c.id === "patch") for (const b of team()) { if (b.ko) revive(b); b.shield = 100; }
+  else if (c.id === "spare") G.nukes = Math.min(5, G.nukes + 1);
+  else {
+    G.chips[c.id] = chip(c.id) + 1; G.chipN++;
+    if (c.id === "core") G.nukes = Math.min(5, G.nukes + 1);
+    if (c.id === "turbo" && G.turbo > 0) { G.turboMax = (6 + .6 * save.jet) * (1 + .5 * chip("turbo")); G.turbo = G.turboMax; }
+  }
+  G.draft = null; mission("chip", 1);
+  for (const b of alive()) b.inv = Math.max(b.inv, .8);  // a moment to get bearings
+  popup(bird.x + 60, bird.y - 46, c.name + (c.max < 90 ? " LV " + chip(c.id) : "") + "!", c.c); sfx.weapon();
+}
+function draftKey(e) {
+  const D = G && G.draft; if (!D) return false;
+  if (e.repeat) return true;
+  const keys = ["Digit1", "Digit2", "Digit3", "Numpad1", "Numpad2", "Numpad3"], n = keys.indexOf(e.code) % 3;
+  if (keys.includes(e.code)) { D.sel = n; pickChip(n, true); }
+  else if (e.code === "ArrowLeft" || e.code === "KeyA") { D.sel = (D.sel + 2) % 3; sfx.click(); }
+  else if (e.code === "ArrowRight" || e.code === "KeyD") { D.sel = (D.sel + 1) % 3; sfx.click(); }
+  else if (e.code === "Enter" || e.code === "NumpadEnter") pickChip(D.sel, true);   // never Space: it is the flap key
+  return true;
+}
+/* Wingmen orbit the birds and shoot; CHAIN REACTION blasts go off a beat after the robot that caused them; NUKE CORE recharges. */
+function updWing(dt) {
+  const n = chip("wing"), tm = team();
+  while (G.wing.length < n) G.wing.push({ a: 0, fireT: .3 + G.wing.length * .14, x: bird.x, y: bird.y, aim: 0 });
+  G.wing.forEach((d, i) => {
+    const h0 = tm[i % tm.length], h = h0.ko ? bird : h0, an = G.t * 2.2 + i * TAU / n;
+    d.x += (h.x - 8 + Math.cos(an) * 50 - d.x) * Math.min(1, dt * 10); d.y += (h.y - 4 + Math.sin(an) * 36 - d.y) * Math.min(1, dt * 10);
+    if ((d.fireT -= dt) <= 0) {
+      d.fireT = WING.rate; const T = pick(d.x, d.y);
+      if (T) {
+        const a = Math.atan2(T.y - d.y, T.x - d.x); d.aim = a;
+        G.shots.push({ x: d.x + Math.cos(a) * 10, y: d.y + Math.sin(a) * 10, vx: Math.cos(a) * WING.v + bird.vx * .4, vy: Math.sin(a) * WING.v, a, life: 1.2, t: 0, w: WING, dmg: shotDmg() * WING.d, pierce: 0, hits: null, b: 0, ph: 0 });
+        if (gate("wing", 90)) tone(1250, .04, "square", .014, 520);
+      }
+    }
+  });
+  for (const c of G.chain) if ((c.t -= dt) <= 0) {
+    const l = chip("chain"), rad = 60 + 30 * l, d = shotDmg() * (2 + l);
+    burst(c.x, c.y, 16, "#ffb04a", 280, .5, 4); G.rings.push({ x: c.x, y: c.y, r: rad, life: .3, max: .3 }); sfx.boom();
+    for (const r of G.robots) if (!r.dead && Math.hypot(r.x - c.x, r.y - c.y) < rad) hurtRobot(r, d);
+    for (const b of G.blocks) if (!b.dead && Math.hypot(b.x + 20 - c.x, b.y + 20 - c.y) < rad) hitBlock(b, d);
+    for (const o of G.drones) if (Math.hypot(o.x - c.x, o.y - c.y) < rad) o.hp -= d;
+    for (const m of G.mines) if (!m.dead && Math.hypot(m.x - c.x, m.y - c.y) < rad) popMine(m, 20);
+  }
+  G.chain = G.chain.filter(c => c.t > 0);
+  const core = chip("core");
+  if (core && G.nukes < 5 && (G.nukeCharge += dt) >= (core > 1 ? 45 : 70)) { G.nukeCharge = 0; G.nukes++; popup(bird.x + 40, bird.y - 50, "+1 NUKE (CORE)", "#ff9ab0"); sfx.power(); }
+}
+function critFx(x, y) { burst(x, y, 6, "#fff3a0", 200, .3, 3, 0); if (gate("crit", 160)) popup(x, y - 18, "CRIT!", "#fff36b"); }
+/* ---------- FX HELPERS ---------- */
+const add = n => { G.bonus += n; };
+const earn = n => { save.coins += n; G.runCoins += n; };
+function burst(x, y, n, col, sp = 200, life = .6, size = 3, grav = 300) {
+  const cap = save.low ? 140 : 500; if (save.low) n = Math.ceil(n / 3);   // LOW GRAPHICS for slow Chromebooks
+  for (let i = 0; i < n && G.parts.length < cap; i++) {
+    const a = R(0, 6.28), s = R(.2, 1) * sp;
+    G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life, max: life, col, size, grav });
+  }
+}
+const puff = (x, y, vx, vy, col, size, life, grav) => { if (G.parts.length < (save.low ? 100 : 480)) G.parts.push({ x, y, vx, vy, life, max: life, col, size, grav }); };
+const popup = (x, y, text, col) => G.texts.push({ x, y, text, col, life: 1.3 });
+function updFx(dt) {
+  for (const p of G.parts) { p.vy += p.grav * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const t of G.texts) { t.y -= 45 * dt; t.life -= dt; }
+  G.texts = G.texts.filter(t => t.life > 0);
+  for (const a of G.arcs) a.life -= dt; G.arcs = G.arcs.filter(a => a.life > 0);
+  for (const r of G.rings) r.life -= dt; G.rings = G.rings.filter(r => r.life > 0);
+  if (G.nukeFx && (G.nukeFx.t += dt) > 2.2) G.nukeFx = null;
+  G.copyT -= dt;
+  G.shake *= Math.pow(.02, dt); G.flash -= dt; G.banner -= dt; G.fade -= dt; G.wFlash -= dt;
+}
+
+/* ---------- DAMAGE / COLLISION HANDLERS ---------- */
+const shotDmg = () => 10 * (1 + .5 * G.dmgLvl);                          // orange bubbles raise POWER
+function hitBlock(b, d) {
+  b.hp -= d; burst(b.x + 20, b.y + 20, 2, MAT[b.mat].col, 120, .3, 3);
+  if (b.hp <= 0 && !b.dead) { b.dead = true; burst(b.x + 20, b.y + 20, 12, MAT[b.mat].col, 240, .8, 5); G.shake = Math.max(G.shake, 3); add(MAT[b.mat].pts); sfx.crack(); }
+}
+function hurtRobot(r, d) {
+  if (r.dead) return;
+  r.hp -= d; burst(r.x, r.y, 3, "#ffe14a", 120, .3, 3);
+  if (r.hp <= 0) {
+    r.dead = true; burst(r.x, r.y, 28, "#ff9a2a", 320, .8, 5); burst(r.x, r.y, 10, "#fff", 200, .4, 4); G.rings.push({ x: r.x, y: r.y, r: 44, life: .25, max: .25 });
+    G.shake = Math.max(G.shake, 9 * fxK()); const m = bump(), pts = ((r.mode === "chase" ? 200 : 150) + 5 * r.lv) * m; add(pts); earn(2); G.kills++; save.st.k++;
+    G.stop = Math.max(G.stop, .035); popup(r.x, r.y - 20, "+" + pts + (m > 1 ? " x" + m : ""), m > 1 ? "#ff9ab0" : "#ffe14a"); sfx.boom();
+    gainXp(r.mode === "chase" ? 1.5 : 1); mission("kill", 1);
+    if (chip("vamp")) for (const b of alive()) b.shield = Math.min(100, b.shield + 2 * chip("vamp"));
+    if (chip("chain")) G.chain.push({ x: r.x, y: r.y, t: .12 });
+  }
+}
+/* COMBO: kills less than 2.5 s apart stack; every 4 in a row adds x1 to their points (up to x5). Every 10th pays coins. Getting hit resets it. */
+function bump() {
+  G.combo++; G.comboT = 2.5;
+  const m = Math.min(5, 1 + Math.floor(G.combo / 4)); G.comboMax = Math.max(G.comboMax, m); mission("combo", m);
+  if (G.combo % 4 === 0 && G.combo <= 16) popup(bird.x + 40, bird.y - 62, "COMBO x" + m + "!", "#ff9ab0");
+  if (G.combo % 10 === 0) { earn(5); popup(bird.x + 60, bird.y - 36, "COMBO " + G.combo + "! +5 COINS", "#ffd23e"); sfx.coin(); }
+  return m;
+}
+function popMine(m, pts) { m.dead = true; burst(m.x, m.y, 18, "#ff7a2a", 260, .5, 4); G.rings.push({ x: m.x, y: m.y, r: 40, life: .22, max: .22 }); G.shake = Math.max(G.shake, 6); if (pts) add(pts); sfx.boom(); }
+/* Splash: every impact chips nearby blocks and robots. Blast weapons (missiles, flak) hit a wide area at full force. */
+function splash(x, y, s) {
+  const w = s.w, bl = chip("blast"), rad = (24 + 14 * G.dmgLvl) * (w.blast || 1) * (1 + .35 * bl), d = s.dmg * (w.blast ? 1 : .5) * (1 + .2 * bl);
+  burst(x, y, w.rate < .1 ? 2 : 6, "#fff3a0", 150, .3, 3, 0);
+  if (w.blast) { G.rings.push({ x, y, r: rad, life: .25, max: .25 }); burst(x, y, 10, "#ff9a2a", 260, .4, 4); G.shake = Math.max(G.shake, 2 + w.blast); sfx.boom(); }
+  for (const b of G.blocks) if (!b.dead && Math.hypot(b.x + 20 - x, b.y + 20 - y) < rad) hitBlock(b, d);
+  for (const r of G.robots) if (!r.dead && Math.hypot(r.x - x, r.y - y) < rad) hurtRobot(r, d * 1.2);
+  if (w.blast) {
+    for (const o of G.drones) if (Math.hypot(o.x - x, o.y - y) < rad) o.hp -= d;
+    for (const m of G.mines) if (!m.dead && Math.hypot(m.x - x, m.y - y) < rad) popMine(m, 20);
+  }
+}
+/* Player damage. Returns true if it landed (ring / i-frames block it). A shattered shield knocks a bird out:
+   solo, that ends the run; with two players the bird comes back after 8 seconds unless both are down. */
+function hurt(b, d) {
+  if (!b || b.ko || b.inv > 0 || b.ring > 0 || state === "RESPAWN" || G.draft) return false;
+  d *= 1 - .15 * chip("armor");
+  b.shield -= d; b.inv = .5; G.shake = Math.max(G.shake, 12 * fxK()); G.flash = .25; sfx.hurt(); G.combo = 0; G.comboT = 0;
+  burst(b.x, b.y, 10, "#ff5a5a", 220, .5, 4);
+  if (b.shield <= 0) {
+    if (chip("wind") && !G.windUsed) {               // SECOND WIND chip: one free save per run
+      G.windUsed = true; b.shield = 50; b.ring = 2.2; G.bolts = []; G.rings.push({ x: b.x, y: b.y, r: 220, life: .5, max: .5 });
+      popup(b.x, b.y - 40, "SECOND WIND!", "#9cf58a"); sfx.power(); return true;
+    }
+    knockOut(b);
+  }
+  return true;
+}
+function knockOut(b) {
+  b.shield = 0; b.ko = true; b.koT = 8; b.ring = 0;
+  burst(b.x, b.y, 70, "#8ff0ff", 420, 1.2, 5, 200); burst(b.x, b.y, 30, "#fff", 300, .9, 4, 100); sfx.boom(1);
+  if (!alive().length) die();
+  else { G.shake = 18 * fxK(); popup(b.x, b.y - 40, "P" + b.n + " DOWN! BACK IN 8", "#ff9ab0"); }
+}
+function revive(b) { b.ko = false; b.koT = 0; b.shield = 45; b.ring = 2; b.inv = 1; b.vy = -200; burst(b.x, b.y, 24, "#9cf58a", 240, .6, 4, 0); sfx.power(); }
+/* GAME OVER: save best + coins, log the run, show the results card (which waits for RETRY or HOME). */
+function die() {
+  state = "RESPAWN"; G.timer = 3.6; G.shake = 24 * fxK(); sfx.over(); input.k1 = input.k2 = false; ptr.clear();
+  save.best = Math.max(save.best, G.score); save.top = Math.max(save.top, G.level); save.bestDist = Math.max(save.bestDist, G.dist);
+  if (G.daily) { if (save.dDay !== today()) { save.dDay = today(); save.dBest = 0; } G.dBest0 = save.dBest; save.dBest = Math.max(save.dBest, G.score); save.dRuns++; mission("daily", 1); }
+  logRun(); checkAch(); store();
+}
+/* One step up the arsenal (blue bubble or boss kill). At the top it pays points instead. */
+function weaponUp(x, y) {
+  if (G.weapon < TOPW) { G.weapon++; G.wFlash = 1.8; popup(x, y, WEAPONS[G.weapon].name + "!", "#8fd8ff"); sfx.weapon(); }
+  else { add(250); popup(x, y, "MAX WEAPON +250", "#8fd8ff"); sfx.power(); }
+}
+/* Bubble pickup effects + floating pop-up text. o = the bubble, p = the bird that flew into it. Green revives a downed partner first. */
+function collect(o, p) {
+  o.got = true; burst(o.x, o.y, 18, BUB[o.type].c, 220, .6, 4, 0); add(50);
+  if (o.type === "blue") weaponUp(o.x, o.y);
+  if (o.type === "green") {
+    const down = team().find(b => b.ko);
+    if (down) { revive(down); popup(o.x, o.y, "P" + down.n + " IS BACK!", "#9cf58a"); }
+    else { p.shield = Math.min(100, p.shield + 25); p.ring = 1.8; popup(o.x, o.y, "+SHIELD", "#9cf58a"); sfx.power(); }
+  }
+  if (o.type === "orange") { G.dmgLvl = Math.min(6, G.dmgLvl + 1); popup(o.x, o.y, "+POWER", "#ffc46b"); sfx.power(); }
+  if (o.type === "yellow") { G.turboMax = (6 + .6 * save.jet) * (1 + .5 * chip("turbo")); G.turbo = G.turboMax; popup(o.x, o.y, "TURBO!", "#ffe14a"); G.shake = Math.max(G.shake, 6 * fxK()); sfx.turbo(); }
+  if (o.type === "nuke") { G.nukes = Math.min(5, G.nukes + 1); popup(o.x, o.y, "+1 NUKE! PRESS N", "#ff9ab0"); sfx.power(); }
+}
+/* NUKE: wipes every enemy and hazard on screen, clears enemy fire, takes a quarter off each boss (even through BASTION's shield). */
+function nuke() {
+  if (!flying() || G.paused || G.draft || state === "RESPAWN") return;
+  if (G.nukes <= 0 || G.nukeFx) { sfx.no(); if (G.nukes <= 0) popup(bird.x + 40, bird.y - 40, "NO NUKES", "#dfe6f5"); return; }
+  G.nukes--; save.st.n++; mission("nuke", 1);
+  const x0 = G.cam - 40, x1 = G.cam + W + 120, on = x => x > x0 && x < x1; let n = 0;
+  for (const r of G.robots) if (!r.dead && on(r.x)) { hurtRobot(r, 1e9); n++; }
+  for (const o of G.drones) if (o.hp > 0) { o.hp = 0; n++; }
+  for (const m of G.mines) if (!m.dead && on(m.x)) { popMine(m, 20); n++; }
+  for (const z of G.zaps) if (!z.dead && on(z.x)) { z.dead = true; burst(z.x, z.y, 8, z.col, 260, .5, 4, 0); add(30); n++; }
+  for (const g of G.gates) if (!g.dead && on(g.x)) { g.dead = true; add(30); n++; }
+  for (const r of G.rockets) if (r.st > 0) { r.dead = true; n++; }
+  for (const b of G.blocks) if (!b.dead && on(b.x)) hitBlock(b, 1e9);
+  G.bolts = [];
+  if (G.boss) for (const B of G.boss.list) if (hurtBoss(B, B.max * .25, true)) { burst(B.x, B.y, 30, "#fff", 400, .8, 5, 0); n++; }
+  G.nukeBest = Math.max(G.nukeBest, n);
+  G.nukeFx = { t: 0, x: G.cam + W * .62 }; G.stop = .22; G.shake = 40 * fxK(); for (const b of alive()) b.ring = Math.max(b.ring, 1.2);
+  G.rings.push({ x: bird.x, y: bird.y, r: 1100, life: .9, max: .9 });
+  popup(bird.x + 120, bird.y - 50, n ? "NUKED " + n + "!" : "NUKE!", "#ff9ab0"); sfx.nuke();
+}
+
+/* ---------- AIMING + FIRING ---------- */
+/* Nearest thing worth shooting from (px,py): hunters, drones and bosses first, idle robots and mines only if ahead, else a block.
+   Returns { t: kind, o: object, x, y }. skip = objects to ignore, range = optional reach (for chain lightning). */
+function pick(px, py, skip, range) {
+  let best = null, bd = 1e9;
+  const test = (t, o, x, y, w, ahead) => {
+    if (skip && skip.includes(o)) return;
+    const dx = x - px, dy = y - py, d0 = Math.hypot(dx, dy);
+    if (dx > 720 || dx < -520 || (ahead && dx < 30) || (range && d0 > range)) return;
+    if (d0 * w < bd) { bd = d0 * w; best = { t, o, x, y }; }
+  };
+  for (const r of G.robots) if (!r.dead) r.mode === "chase" ? test(1, r, r.x, r.y, .5) : test(1, r, r.x, r.y, .8, true);
+  for (const o of G.drones) if (o.hp > 0) test(2, o, o.x, o.y, .5);
+  if (G.boss) for (const B of G.boss.list) if (B.dying <= 0 && arrived(B)) test(3, B, B.x, B.y, .6);
+  for (const m of G.mines) if (!m.dead) test(4, m, m.x, m.y, .9, true);
+  if (!best) for (const b of G.blocks) if (!b.dead) test(0, b, b.x + 20, b.y + 20, 1, true);
+  return best;
+}
+/* Direct damage to a picked target (used by the hit-scan LIGHTNING ARC). */
+function strike(T, d) {
+  const o = T.o;
+  if (T.t === 0) hitBlock(o, d); else if (T.t === 1) hurtRobot(o, d); else if (T.t === 2) o.hp -= d; else if (T.t === 3) hurtBoss(o, d);
+  else { o.hp -= d; if (o.hp <= 0) popMine(o, 20); }
+}
+function fire(p) {                                     // p = the bird firing; chips add shots, pierce and crits
+  const w = WEAPONS[G.weapon], T = pick(p.x, p.y), a = T ? Math.atan2(T.y - p.y, T.x - p.x) : 0, dmg = shotDmg() * w.d;
+  const split = chip("split"), crit = chip("crit") * .12;
+  p.aim = a; p.fireT += w.rate * (1 - .08 * save.rate) / (1 + .12 * chip("over")); p.muzzle = .05; sfx.shoot(w);   // FIRING SPEED upgrade + OVERCLOCK chip
+  const mx = p.x + 4 + Math.cos(a) * 24, my = p.y + 9 + Math.sin(a) * 24;              // muzzle position
+  if (w.k === "arc") {                                                                  // instant bolt that jumps to more targets
+    let fx = mx, fy = my, d = dmg; const hit = [];
+    for (let j = 0; j < 3 + split; j++) {
+      const N = pick(fx, fy, hit, j ? 240 : 0); if (!N) break;
+      const c = Math.random() < crit; strike(N, c ? d * 3 : d); if (c) critFx(N.x, N.y);
+      G.arcs.push({ x1: fx, y1: fy, x2: N.x, y2: N.y, life: .1 }); burst(N.x, N.y, 3, "#bff4ff", 140, .25, 3, 0);
+      hit.push(N.o); fx = N.x; fy = N.y; d *= .6;
+    }
+    if (!hit.length) G.arcs.push({ x1: fx, y1: fy, x2: fx + 150, y2: fy + R(-34, 34), life: .08 });
+    return;
+  }
+  const n = w.n + split, sp = w.sp || (split ? .12 : 0);
+  for (let i = 0; i < n; i++) {
+    const m = i - (n - 1) / 2, aa = a + m * sp + (w.jit ? R(-w.jit, w.jit) : 0);
+    const off = w.k === "mini" ? (p.shotN++ % 3 - 1) * 4 : m * (w.par || 0);           // minigun cycles its three barrels
+    /* Every shot lives long enough to cross the screen, even at top cruise speed. */
+    const reach = 760 / Math.max(200, w.v * Math.max(.5, Math.cos(aa)) - .6 * p.vx);
+    const c = Math.random() < crit, pr = (w.pierce || 0) + chip("pierce");
+    G.shots.push({ x: mx - Math.sin(a) * off, y: my + Math.cos(a) * off, vx: Math.cos(aa) * w.v + p.vx * .4, vy: Math.sin(aa) * w.v, a: aa, life: Math.max(w.life || 1.3, reach), t: 0,
+                   w, dmg: c ? dmg * 3 : dmg, crit: c, pierce: pr, hits: pr ? [] : null, b: w.bounce || 0, ph: i });
+  }
+}
+/* A shot hits the first thing it touches. Piercing shots (wave, discs, rail) carry on and remember what they already hit. */
+function shotHit(s) {
+  const d = s.dmg, r = s.w.k === "shell" || s.w.k === "rail" ? 7 : 0, seen = o => s.hits && s.hits.includes(o);
+  const stop = o => { splash(s.x, s.y, s); if (s.crit) critFx(s.x, s.y); if (s.pierce > 0) { s.pierce--; s.hits.push(o); return false; } s.life = 0; return true; };
+  for (const b of G.blocks) if (!b.dead && s.x > b.x - r && s.x < b.x + BS + r && s.y > b.y - r && s.y < b.y + BS + r && !seen(b)) { hitBlock(b, d); if (stop(b)) return; }
+  for (const o of G.robots) if (!o.dead && Math.abs(s.x - o.x) < 16 + r && Math.abs(s.y - o.y) < 22 + r && !seen(o)) { hurtRobot(o, d); if (stop(o)) return; }
+  for (const o of G.drones) if (o.hp > 0 && Math.hypot(s.x - o.x, s.y - o.y) < 15 + r && !seen(o)) { o.hp -= d; burst(s.x, s.y, 3, "#fff3a0", 120, .3, 3); if (stop(o)) return; }
+  for (const m of G.mines) if (!m.dead && Math.hypot(s.x - m.x, s.y - m.y) < 17 + r && !seen(m)) { m.hp -= d; if (m.hp <= 0) popMine(m, 20); if (stop(m)) return; }
+  if (G.boss) for (const B of G.boss.list) if (B.dying <= 0 && Math.abs(s.x - B.x) < B.K.hw + r && Math.abs(s.y - B.y) < B.K.hh + r && !seen(B)) { burst(s.x, s.y, 3, hurtBoss(B, d) ? "#ffe14a" : "#dfe6f5", 140, .3, 3); if (stop(B)) return; }
+}
+
+/* ---------- MAIN UPDATE ---------- */
+function update(dt) {
+  if (G.paused === 1) return;                                              // pause menu: everything frozen
+  if (G.paused === 2) {                                                    // 3-2-1 countdown with beeps
+    const a = Math.ceil(G.count); G.count -= dt;
+    if (G.count <= 0) { G.paused = 0; sfx.beep(1); } else if (Math.ceil(G.count) < a) sfx.beep(0);
+    return;
+  }
+  if (G.draft) { G.draft.t += dt; return; }                                // chip draft: the world waits for a pick
+  if (G.stop > 0) { G.stop -= dt; return; }                                // hit-stop: a tiny freeze on big hits
+  if (G.slow > 0) { G.slow -= dt; dt *= .35; }                             // slow motion while a boss falls
+  else if (G.draftQ.length && flying()) { openDraft(G.draftQ.shift()); return; }
+  G.t += dt;
+  if (!flying() && state !== "RESPAWN") { updFx(dt); return; }
+  if (state === "RESPAWN") { G.timer = Math.max(0, G.timer - dt); updFx(dt); return; }
+  flight(dt); updFx(dt);
+  if (G.intro > 0) G.intro -= dt;
+  if (G.zoneT > 0) G.zoneT -= dt;
+  const z = zoneNow(); if (z !== G.zone) { G.prevZone = G.zone; G.zone = z; G.fade = .8; if (z < 3) G.zoneT = 2.6; }   // backdrop cross-fade + zone title
+}
+const gateY = g => g.cy + Math.sin(G.t * g.sp + g.ph) * g.amp;
+/* FLIGHT/PURSUIT physics: the flock shares forward speed (cruise or turbo); each bird's own thrust fights gravity. */
+function flight(dt) {
+  const turbo = G.turbo > 0; if (turbo) G.turbo -= dt;
+  G.air += dt;
+  if (G.comboT > 0 && (G.comboT -= dt) <= 0) G.combo = 0;
+  const x0 = bird.x, thrust = (turbo ? 2300 : 1750) * (1 + .06 * save.jet), lim = (turbo ? 650 : 500) + 20 * save.jet;   // JETPACK upgrade
+  bird.vx += (cruise() + (turbo ? 350 : 0) - bird.vx) * Math.min(1, dt * (turbo ? 3 : .9));   // faster every level
+  bird.x += bird.vx * dt;
+  for (const b of team()) {
+    if (b !== bird) { b.vx = bird.vx; b.x = bird.x - 52; }          // player 2 keeps formation just behind
+    if (b.ko) {                                      // knocked out: a ghost drifts along until its countdown ends
+      b.vy += ((240 + b.n * 40 - b.y) * 2 - b.vy) * Math.min(1, dt * 3); b.y += b.vy * dt;
+      if ((b.koT -= dt) <= 0) { revive(b); popup(b.x, b.y - 40, "P" + b.n + " IS BACK!", "#9cf58a"); }
+      continue;
+    }
+    const h = holding(b);
+    b.vy = clamp(b.vy + (900 - (h ? thrust : 0)) * dt, -lim, lim + 20);
+    b.y += b.vy * dt;
+    if (b.y > GROUND - 16) { b.y = GROUND - 16; b.vy = b.vy > 250 ? -b.vy * .35 : 0; }
+    if (b.y < TOP + 18) { b.y = TOP + 18; if (b.vy < 0) b.vy = 0; }  // stay below the HUD bar
+    b.inv -= dt; b.ring -= dt; b.muzzle -= dt;
+    if (chip("regen")) b.shield = Math.min(100, b.shield + chip("regen") * dt);
+    if (h && (b.smokeT -= dt) <= 0) { b.smokeT = .045; puff(b.x - 20 + R(-2, 2), b.y + 24, b.vx - R(60, 140), R(70, 130), Math.random() < .5 ? "#ffffff" : "#ffe9a8", R(3, 6), .42, -140); }   // jet smoke
+    b.fireT -= dt; for (let k = 0; b.fireT <= 0 && k < 4; k++) fire(b);   // auto fire: fast guns may fire more than once a frame
+    b.aimS += (b.aim - b.aimS) * Math.min(1, dt * 14);
+  }
+  G.cam = Math.max(0, bird.x - 300);
+  G.dist = Math.max(0, (bird.x - 150) / 10);
+  G.score = Math.floor(G.dist * 2) + G.bonus; save.best = Math.max(save.best, G.score);
+  if (!G.bestShown && G.best0 > 0 && G.score > G.best0) { G.bestShown = true; banner("NEW BEST SCORE! KEEP GOING!", "gold", 2.2); sfx.level(); }
+
+  /* LEVEL PROGRESS: distance fills the level; boss levels end with the boss instead of a plain level-up */
+  if (!G.boss) {
+    G.prog += Math.max(0, bird.x - x0) / 10;
+    if (G.prog >= LVL_LEN) { if (G.level % BOSS_EVERY === 0) startBoss(); else levelUp(); }
+  }
+  gen();
+  for (const z of G.zaps) { z.a += z.spin * dt; if (z.amp) z.y = z.y0 + Math.sin(G.t * z.sp + z.ph) * z.amp; }
+  updWing(dt);                                        // chip helpers: wingmen, chain blasts, nuke recharge
+
+  /* player shots: move by weapon type, then collide */
+  for (const s of G.shots) {
+    const k = s.w.k; s.t += dt;
+    if (k === "missile") {                            // steer toward the nearest target, speeding up
+      if ((s.tt = (s.tt || 0) - dt) <= 0) { s.tt = .1; s.tg = pick(s.x, s.y); }
+      if (s.tg) { const da = Math.atan2(s.tg.y - s.y, s.tg.x - s.x) - s.a; s.a += clamp(Math.atan2(Math.sin(da), Math.cos(da)), -7 * dt, 7 * dt); }
+      const sp = s.w.v + 420 * Math.min(1, s.t * 2); s.vx = Math.cos(s.a) * sp + bird.vx * .4; s.vy = Math.sin(s.a) * sp;
+      if (Math.random() < dt * 40) puff(s.x, s.y, bird.vx * .5, 0, "#eef2fb", 4, .3, -40);
+    }
+    s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt;
+    if (k === "wave") { const o = Math.sin(s.t * 16) * 30 * (s.ph % 2 ? 1 : -1), dw = o - (s.wo || 0); s.wo = o; s.x -= Math.sin(s.a) * dw; s.y += Math.cos(s.a) * dw; }
+    if (s.y > GROUND - 4 || s.y < TOP + 6) {
+      if (s.b > 0) { s.b--; s.vy = -s.vy; s.y = clamp(s.y, TOP + 6, GROUND - 4); }   // discs ricochet off floor and ceiling
+      else if (s.y > GROUND || s.y < TOP - 40) s.life = 0;
+    }
+    if (s.life > 0) shotHit(s);
+  }
+  G.shots = G.shots.filter(s => s.life > 0);
+
+  /* ROBOTS: ambush trigger + pursuit AI (each hunter tails one bird) */
+  let chasers = 0;
+  for (const r of G.robots) {
+    if (r.dead) continue;
+    if (r.mode === "idle") {
+      if (bird.x > r.x + 110) { r.mode = "chase"; r.vx = bird.vx; r.vy = -300; r.off = R(0, 90); r.fire = R(.8, 1.6); r.n = 0; popup(r.x, r.y - 30, "AMBUSH!", "#ff8a9a"); burst(r.x, r.y + 18, 12, "#8ff0ff", 160, .4, 4, 0); sfx.ambush(); }
+      continue;
+    }
+    chasers++;
+    const tb = r.tb && !r.tb.ko ? r.tb : (r.tb = anyBird());
+    const tx = bird.x - 170 - r.off, ty = tb.y + Math.sin(G.t * 1.5 + r.off) * 40;
+    const dvx = clamp(bird.vx + (tx - r.x) * 1.5, 0, cruise() + 210), dvy = (ty - r.y) * 3;
+    r.vx += (dvx - r.vx) * Math.min(1, dt * 3); r.vy += (dvy - r.vy) * Math.min(1, dt * 3);
+    r.x += r.vx * dt; r.y = clamp(r.y + r.vy * dt, TOP + 22, GROUND - 24);
+    if (bird.x - r.x > 1000) { r.dead = true; popup(bird.x - 150, bird.y - 40, "OUTRAN!", "#ffe14a"); continue; }   // turbo escape
+    r.fire -= dt;
+    if (r.fire <= 0 && bird.x - r.x < 700) {
+      r.fire = R(1.1, 1.9) / (1 + Math.min(1.2, .03 * r.lv)); r.n++;                              // tougher bots shoot faster
+      if (r.n % 3 === 0) G.drones.push({ x: r.x, y: r.y, vx: 0, vy: 0, hp: 10 + r.lv, life: 5 });  // homing drone
+      else { const a = Math.atan2(tb.y - r.y, tb.x - r.x); G.bolts.push({ x: r.x, y: r.y, vx: Math.cos(a) * 560 + cruise() - 290, vy: Math.sin(a) * 560, life: 2.5, dmg: 8 + Math.min(6, r.lv * .2) }); }
+    }
+  }
+  G.robots = G.robots.filter(r => !r.dead);
+  if (state !== "RESPAWN") {
+    const ns = chasers > 0 ? "PURSUIT" : "FLIGHT";
+    if (ns === "PURSUIT" && state === "FLIGHT" && !G.boss && G.banner <= 0) banner("ROBOTS ON YOUR TAIL! SHOOT OR GRAB TURBO", "red");
+    state = ns; G.chasers = chasers;
+  }
+  if (G.boss) updBoss(dt);
+
+  /* enemy bolts, orbs, bombs + homing drones damage shields */
+  for (const b of G.bolts) {
+    if (b.g) { b.vy += b.g * dt; if (b.y > GROUND - 8) { b.life = 0; burst(b.x, GROUND - 8, 16, "#ff9a2a", 240, .5, 5); sfx.boom(); } }
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    if (b.life > 0) for (const p of alive()) if (Math.hypot(b.x - p.x, b.y - p.y) < (b.bomb ? 22 : 17) && hurt(p, b.dmg)) { b.life = 0; if (b.bomb) burst(b.x, b.y, 16, "#ff9a2a", 240, .5, 5); break; }
+  }
+  G.bolts = G.bolts.filter(b => b.life > 0);
+  for (const o of G.drones) {
+    const tb = near(o.x, o.y), a = Math.atan2(tb.y - o.y, tb.x - o.x), ds = 90 + cruise();   // drones keep pace as the birds speed up
+    o.vx += (Math.cos(a) * ds - o.vx) * dt * 2.5; o.vy += (Math.sin(a) * ds - o.vy) * dt * 2.5;
+    o.x += o.vx * dt; o.y += o.vy * dt; o.life -= dt;
+    if (o.hp > 0 && !tb.ko && Math.hypot(o.x - tb.x, o.y - tb.y) < 20 && hurt(tb, 15)) { o.hp = 0; o.rammed = true; burst(o.x, o.y, 14, "#ff7a2a", 220, .5, 4); }
+    if (o.hp <= 0 && o.life > 0) {
+      o.life = 0; burst(o.x, o.y, 12, "#ff7a2a", 200, .5, 4); sfx.crack();
+      if (!o.rammed) { add(40 * bump()); gainXp(.4); mission("drone", 1); }
+    }
+  }
+  G.drones = G.drones.filter(o => o.life > 0);
+  if (state === "RESPAWN") return;
+
+  for (const p of alive()) touch(p);                  // each bird still flying meets the course
+  /* ROCKETS: a warning sign tracks a bird, locks, then the rocket screams in from the right */
+  for (const r of G.rockets) {
+    if (r.st === 0) { if (r.x < G.cam + W) { r.st = 1; r.t = 1.1; r.tb = anyBird(); r.y = r.tb.y; } continue; }
+    if (r.st === 1) {
+      const tb = r.tb && !r.tb.ko ? r.tb : (r.tb = anyBird());
+      r.t -= dt; if (r.t > .3) r.y = clamp(r.y + (tb.y - r.y) * Math.min(1, dt * 5), TOP + 26, GROUND - 20);
+      if (r.t <= 0) { r.st = 2; r.rx = G.cam + W + 30; }
+      continue;
+    }
+    r.rx += (bird.vx - 520 - r.sp) * dt;
+    for (const p of alive()) if (Math.hypot(r.rx - p.x, r.y - p.y) < 24) { r.dead = true; burst(r.rx, r.y, 20, "#ff7a2a", 280, .5, 4); G.shake = Math.max(G.shake, 6 * fxK()); sfx.boom(); if (G.turbo > 0) add(20); else hurt(p, 18); break; }
+    if (r.rx < G.cam - 60) r.dead = true;
+  }
+  G.rockets = G.rockets.filter(r => !r.dead);
+  /* COLLAPSE: blocks with nothing beneath fall; living robots count as support, so destroying one drops its roof */
+  for (const b of G.blocks) {
+    if (b.dead) continue;
+    let floor = GROUND;
+    for (const c of G.blocks) if (c !== b && !c.dead && c.x === b.x && c.y >= b.y + BS - 1 && c.y < floor) floor = c.y;
+    for (const r of G.robots) if (!r.dead && r.mode === "idle" && Math.abs(r.x - b.x - 20) < 2 && r.y - 20 >= b.y + BS - 1 && r.y - 20 < floor) floor = r.y - 20;
+    if (b.y + BS < floor - 1) {
+      b.vy = (b.vy || 0) + 900 * dt; b.y = Math.min(b.y + b.vy * dt, floor - BS);
+      if (b.y >= floor - BS) { if (b.vy > 250) { hitBlock(b, 20); burst(b.x + 20, b.y + 40, 6, MAT[b.mat].col, 160, .4, 4); } b.vy = 0; }
+    } else b.vy = 0;
+  }
+  /* MAGNET chip: coins and bubbles drift to the nearest bird */
+  const mg = chip("magnet");
+  if (mg) {
+    const rad = [0, 120, 190, 280][mg], pull = o => { if (o.got) return; const p = near(o.x, o.y), d = Math.hypot(p.x - o.x, p.y - o.y); if (d < rad && d > 1) { const k = Math.min(1, 720 * dt / d); o.x += (p.x - o.x) * k; o.y += (p.y - o.y) * k; } };
+    G.coins.forEach(pull); G.bubbles.forEach(pull);
+  }
+  /* cull things far behind the camera */
+  const cx = G.cam - 250;
+  G.blocks = G.blocks.filter(b => !b.dead && b.x > cx);
+  G.bubbles = G.bubbles.filter(b => !b.got && b.x > cx);
+  G.coins = G.coins.filter(c => !c.got && c.x > cx);
+  G.zaps = G.zaps.filter(z => !z.dead && z.x > cx);
+  G.mines = G.mines.filter(m => !m.dead && m.x > cx);
+  G.gates = G.gates.filter(g => !g.dead && g.x > cx);
+}
+/* One bird against the course: turbo smashes through, otherwise blocks, zappers, mines and gates hurt. */
+function touch(p) {
+  for (const b of G.blocks) {
+    if (b.dead || Math.abs(b.x - p.x) > 70) continue;
+    const nx = clamp(p.x, b.x, b.x + BS), ny = clamp(p.y, b.y, b.y + BS);
+    if (Math.hypot(p.x - nx, p.y - ny) < 15) {
+      if (G.turbo > 0) { hitBlock(b, 9999); G.shake = Math.max(G.shake, 5 * fxK()); }
+      else if (hurt(p, 12)) { hitBlock(b, 70); bird.vx *= .45; p.vy = -120; }
+    }
+  }
+  /* COINS: points now, and coins into the bank for the shop (GOLD RUSH chip makes each worth more) */
+  for (const c of G.coins) if (!c.got && Math.hypot(c.x - p.x, c.y - p.y) < 26) { c.got = true; add(10); earn(1 + chip("gold")); mission("coin", 1 + chip("gold")); burst(c.x, c.y, 6, "#fff3a0", 130, .35, 3, 0); sfx.coin(); }
+  for (const z of G.zaps) {
+    if (z.dead || Math.abs(z.x - p.x) > 160) continue;
+    const dx = Math.cos(z.a) * z.len / 2, dy = Math.sin(z.a) * z.len / 2;
+    const px = p.x - (z.x - dx), py = p.y - (z.y - dy), sx = dx * 2, sy = dy * 2;
+    const t = clamp((px * sx + py * sy) / (sx * sx + sy * sy), 0, 1);
+    if (Math.hypot(px - sx * t, py - sy * t) < 18) {
+      if (G.turbo > 0) { z.dead = true; burst(z.x, z.y, 20, z.col, 300, .6, 4, 0); add(30); G.shake = Math.max(G.shake, 6 * fxK()); sfx.crack(); }
+      else if (hurt(p, 15)) p.vy = -150;
+    }
+  }
+  for (const m of G.mines) {
+    if (m.dead || Math.hypot(m.x - p.x, m.y - p.y) > 26) continue;
+    if (G.turbo > 0) popMine(m, 20); else { hurt(p, 18); popMine(m, 0); }
+  }
+  for (const g of G.gates) {
+    if (g.dead || Math.abs(g.x - p.x) > g.w) continue;
+    if (Math.abs(p.y - gateY(g)) > g.gap / 2 - 12) {
+      if (G.turbo > 0) { g.dead = true; burst(g.x, p.y, 24, g.pillar ? "#b9793f" : "#ff5a6e", 300, .6, g.pillar ? 6 : 4, g.pillar ? 300 : 0); add(30); G.shake = Math.max(G.shake, 6 * fxK()); sfx.crack(); }
+      else if (hurt(p, 15)) bird.vx *= .7;
+    }
+  }
+  for (const b of G.bubbles) if (!b.got && Math.hypot(b.x - p.x, b.y - p.y) < 32) collect(b, p);
+}
+
+/* ============================================================
+   PIXEL BACKDROPS
+   Each zone is painted once, at load, onto small canvases (one art
+   pixel = 3 screen units) using only whole-pixel rectangles and
+   ordered dithering, then scaled up with smoothing off. Layers
+   scroll at different speeds for parallax. Only the backdrop is
+   pixel art; sprites and menus stay smooth.
+   ============================================================ */
+const PX = 3, BW = W / PX, BH = H / PX, BG = GROUND / PX;      // 320 x 180 art pixels, ground line at row 160
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const mk = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+const hsh = n => { n = Math.imul(n ^ n >>> 16, 2246822507); n = Math.imul(n ^ n >>> 13, 3266489909); return (n ^ n >>> 16) >>> 0; };
+function rng(seed) { return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+/* Dithered colour bands down rows y0..y1 of a canvas: the 16-bit gradient look. */
+function bands(c, y0, y1, cols) {
+  const g = c.getContext("2d"), w = c.width, h = y1 - y0, im = g.createImageData(w, h), rgb = cols.map(s => [1, 3, 5].map(i => parseInt(s.substr(i, 2), 16))), n = cols.length - 1;
+  for (let y = 0; y < h; y++) {
+    const t = y / (h - 1) * n, i = Math.min(n - 1, Math.floor(t)), f = clamp((t - i - .5) * 2.2 + .5, 0, 1);
+    for (let x = 0; x < w; x++) { const k = rgb[f > (BAYER[((y + y0) & 3) * 4 + (x & 3)] + .5) / 16 ? i + 1 : i], q = (y * w + x) * 4; im.data[q] = k[0]; im.data[q + 1] = k[1]; im.data[q + 2] = k[2]; im.data[q + 3] = 255; }
+  }
+  g.putImageData(im, 0, y0);
+}
+/* Pixel pen: whole-pixel rectangles and discs that wrap around the canvas edge, so strips tile seamlessly. */
+function pen(c) {
+  const g = c.getContext("2d"), w = c.width;
+  const o = {
+    r(x, y, ww, h, col) { x = Math.round(x); y = Math.round(y); ww = Math.round(ww); h = Math.round(h); if (ww <= 0 || h <= 0) return; g.fillStyle = col; x = ((x % w) + w) % w; g.fillRect(x, y, ww, h); if (x + ww > w) g.fillRect(x - w, y, ww, h); },
+    disc(cx, cy, rad, col, y0 = -rad, y1 = rad) { for (let dy = Math.ceil(y0); dy <= y1; dy++) { const hw = Math.round(Math.sqrt(Math.max(0, rad * rad - dy * dy))); o.r(cx - hw, cy + dy, hw * 2 + 1, 1, col); } },
+    dome(cx, base, rad, col) { o.disc(cx, base, rad, col, -rad, 0); },
+    dith(cx, cy, rad, col) { for (let dy = -rad; dy <= rad; dy++) { const hw = Math.round(Math.sqrt(rad * rad - dy * dy)); for (let x = cx - hw; x <= cx + hw; x++) if ((x + cy + dy) & 1) o.r(x, cy + dy, 1, 1, col); } }
+  };
+  return o;
+}
+/* Crop a painted strip to rows y0..y1 and describe how it scrolls: f = parallax factor, drift = units/s on its own. */
+function strip(c, y0, y1, f, drift = 0) { const d = mk(c.width, y1 - y0); d.getContext("2d").drawImage(c, 0, -y0); return { img: d, y: y0, w: c.width, h: y1 - y0, f, drift }; }
+function skyArt(cols) { const c = mk(BW, BH); bands(c, 0, BG, cols); pen(c).r(0, BG, BW, BH - BG, cols[cols.length - 1]); return c; }
+/* Flat-bottomed cloud: a row of domes with a shaded underside. */
+function cloudArt(p, x, base, s, top, mid, low) {
+  const b = [[0, s], [s * 1.4, s * 1.6], [s * 3, s * 1.25], [s * 4.3, s * .85]];
+  for (const [dx, r] of b) p.dome(Math.round(x + dx), base, Math.round(r), mid);
+  for (const [dx, r] of b) p.dome(Math.round(x + dx), base - 2, Math.round(r) - 1, top);
+  p.r(x - s + 2, base, s * 6.15 - 4, 1, low);
+}
+/* One art pixel drawn straight onto the screen (for the animated details), snapped so its edges stay hard. */
+const P = (x, y, w, h, col) => { const a = Math.round(x * PX * SC) / SC, b = Math.round(y * PX * SC) / SC; ctx.fillStyle = col; ctx.fillRect(a, b, Math.round((x + w) * PX * SC) / SC - a, Math.round((y + h) * PX * SC) / SC - b); };
+/* Three tiny birds flapping across the sky. */
+function flock(col) {
+  for (let i = 0; i < 3; i++) {
+    const span = BW + 30, x = ((G.t * (5 + i * 2) + i * 131) % span + span) % span - 15, y = 26 + i * 13 + Math.round(Math.sin(G.t * .8 + i * 2) * 3);
+    if (Math.floor(G.t * 5 + i) % 2) { P(x - 2, y - 1, 1, 1, col); P(x - 1, y, 1, 1, col); P(x, y + 1, 1, 1, col); P(x + 1, y, 1, 1, col); P(x + 2, y - 1, 1, 1, col); }
+    else { P(x - 2, y, 2, 1, col); P(x, y + 1, 1, 1, col); P(x + 1, y, 2, 1, col); }
+  }
+}
+/* ZONE 0 — sunny meadow: banded blue sky, snow peaks, flat-bottomed clouds, rolling hills with round trees, flowers. */
+function buildMeadow() {
+  const sky = skyArt(["#2a7fe8", "#3d93f2", "#56a8f8", "#78c0fc", "#9ed6fe", "#c4eaff", "#e4f7ff"]), L = [];
+  let p = pen(sky), c;
+  p.dith(291, 47, 23, "#fff8b8"); p.disc(291, 47, 16, "#ffcf3a"); p.disc(291, 47, 14, "#ffe55a"); p.disc(289, 45, 9, "#fff6a8");
+  c = mk(640, BH); p = pen(c);                               // mountains: lit left faces, shaded right faces, jagged snow line
+  const pk = [[36, 60], [118, 44], [196, 68], [300, 50], [372, 62], [470, 42], [556, 66]];
+  for (let x = 0; x < 640; x++) {
+    let h = 0, px = 0;
+    for (const [qx, qh] of pk) for (const s of [-640, 0, 640]) { const v = qh - Math.abs(x - qx - s) * .66; if (v > h) { h = v; px = qx + s; } }
+    h = Math.round(h); if (h <= 0) continue;
+    const top = BG - h, lit = x < px, sd = h > 30 ? Math.round((h - 30) * .5) + 2 + ((x >> 1) & 1) * 2 : 0;
+    p.r(x, top, 1, h, lit ? "#93c9ee" : "#77aede");
+    if (sd) p.r(x, top, 1, Math.min(sd, h), lit ? "#ffffff" : "#d4ebfa");
+  }
+  L.push(strip(c, BG - 70, BG, .1));
+  c = mk(640, BH); p = pen(c);
+  [[40, 48, 8], [150, 34, 6], [250, 64, 9], [372, 40, 7], [468, 72, 6], [562, 46, 9]].forEach(([x, b, s]) => cloudArt(p, x, b, s, "#ffffff", "#cfe9ff", "#a6d4f8"));
+  L.push(strip(c, 14, 76, .05, 5));
+  c = mk(640, BH); p = pen(c);                               // far hills
+  for (let x = 0; x < 640; x++) {
+    const h = Math.round(31 + 13 * Math.sin(x / 640 * TAU * 3) + 6 * Math.sin(x / 640 * TAU * 8 + 1)), top = BG - h;
+    p.r(x, top, 1, h, "#8ddc76"); p.r(x, top, 1, 1, "#d6fbb4"); p.r(x, top + 1, 1, 2, "#abec8c");
+    for (let y = top + 5; y < BG; y++) if (hsh(x * 131 + y * 977) % 29 === 0) p.r(x, y, 2, 1, "#7bcf68");
+  }
+  L.push(strip(c, BG - 54, BG, .2));
+  c = mk(640, BH); p = pen(c);                               // near hills with wildflowers and trees
+  const nh = x => Math.round(19 + 9 * Math.sin(x / 640 * TAU * 4 + 2) + 4 * Math.sin(x / 640 * TAU * 9));
+  for (let x = 0; x < 640; x++) {
+    const h = nh(x), top = BG - h;
+    p.r(x, top, 1, h, "#57c85c"); p.r(x, top, 1, 1, "#a2f088"); p.r(x, top + 1, 1, 2, "#72da68");
+    for (let y = top + 5; y < BG; y++) { const k = hsh(x * 197 + y * 613) % 37; if (k === 0) p.r(x, y, 2, 1, "#47b350"); else if (k === 1 && y < top + 14) p.r(x, y, 1, 1, ["#ffffff", "#ffe14a", "#ff9ac0"][hsh(x) % 3]); }
+  }
+  [[30, 6], [108, 5], [172, 7], [262, 5], [330, 6], [418, 7], [502, 5], [588, 6]].forEach(([x, s]) => {
+    const y = BG - nh(x) + 2;
+    p.r(x - 1, y - s - 3, 2, s + 4, "#8a5a2b"); p.r(x, y - s - 3, 1, s + 4, "#6b4420");
+    p.disc(x, y - s * 2 - 2, s + 1, "#2f9a4a"); p.disc(x - 1, y - s * 2 - 3, s - 1, "#48b85a"); p.r(x - 3, y - s * 3, 2, 1, "#8fe07c"); p.r(x - 4, y - s * 3 + 1, 1, 1, "#8fe07c");
+  });
+  L.push(strip(c, BG - 58, BG, .45));
+  c = mk(640, BH); p = pen(c); const r = rng(7);            // turf, soil, pebbles, grass tufts and flowers
+  p.r(0, BG, 640, 20, "#c98d4f"); p.r(0, BG + 5, 640, 2, "#b2773d");
+  for (let i = 0; i < 170; i++) { const x = Math.floor(r() * 640), y = BG + 8 + Math.floor(r() * 11), k = r(); if (k < .45) p.r(x, y, 3, 2, "#a86a36"); else if (k < .8) p.r(x, y, 2, 1, "#e3b27a"); else { p.r(x, y, 4, 2, "#a86a36"); p.r(x, y, 3, 1, "#bb7c42"); } }
+  p.r(0, BG, 640, 1, "#b6f77a"); p.r(0, BG + 1, 640, 2, "#7be04f"); p.r(0, BG + 3, 640, 1, "#5cc93f"); p.r(0, BG + 4, 640, 1, "#3d9a35");
+  for (let x = 0; x < 640; x += 8) { p.r(x + 1, BG - 2, 1, 2, "#7be04f"); p.r(x + 2, BG - 1, 1, 1, "#b6f77a"); p.r(x + 5, BG - 1, 1, 1, "#7be04f"); }
+  for (let i = 0; i < 16; i++) { const x = 14 + i * 40 + Math.floor(r() * 18), col = ["#ffffff", "#ffe14a", "#ff9ac0"][i % 3]; p.r(x, BG - 3, 1, 3, "#3d9a35"); p.r(x - 1, BG - 4, 3, 1, col); p.r(x, BG - 5, 1, 3, col); p.r(x, BG - 4, 1, 1, "#ff9a2a"); }
+  L.push(strip(c, BG - 6, BH, 1));
+  const anim = () => {                                       // the sun's rays pulse between two frames; birds drift by
+    const f = Math.floor(G.t * 2.5) % 2;
+    for (let i = 0; i < 8; i++) { const a = i * TAU / 8, n = (i + f) % 2 ? 3 : 2; for (let k = 0; k < n; k++) { const d = 20 + k * 3; P(Math.round(291 + Math.cos(a) * d) - 1, Math.round(47 + Math.sin(a) * d) - 1, 2, 2, "#ffe55a"); } }
+    flock("#2c5a9a");
+  };
+  return { sky, L, anim };
+}
+/* ZONE 1 — sunset canyon: violet-to-gold sky, low sun, layered mesas with strata, cacti, rippled sand. */
+function buildCanyon() {
+  const sky = skyArt(["#33246f", "#5e2f8a", "#93408f", "#cc4f85", "#f0647a", "#ff8a66", "#ffb05e", "#ffd482", "#ffefb4"]), L = [];
+  let p = pen(sky), c, r = rng(11);
+  p.dith(232, 124, 37, "#ffe9a8"); p.disc(232, 124, 28, "#fff0b0"); p.disc(232, 124, 22, "#fffbe0");
+  c = mk(640, BH); p = pen(c);                               // streak clouds
+  for (let i = 0; i < 9; i++) { const x = i * 71 + Math.floor(r() * 30), y = 26 + Math.floor(r() * 50), w = 34 + Math.floor(r() * 44); p.r(x, y, w, 2, "#ff9ab8"); p.r(x + 6, y - 1, w - 18, 1, "#ffc8d8"); p.r(x + 10, y + 2, w - 22, 1, "#e07aa8"); }
+  L.push(strip(c, 22, 82, .05, 4));
+  const mesa = (list, col, rim, lines) => {                 // flat-topped rock with a lower shelf and strata lines
+    c = mk(640, BH); p = pen(c);
+    for (const [x0, w, h, sh] of list) for (let i = 0; i < w; i++) {
+      let hh = Math.min(h, (i + 1) * 3, (w - i) * 3); if (i > w * .62) hh = Math.min(hh, h - sh);
+      const x = x0 + i, top = BG - hh; p.r(x, top, 1, hh, col); p.r(x, top, 1, 2, rim);
+      for (let y = BG - 6; y > top + 4; y -= 9) p.r(x, y + (hsh(x0 + (i >> 3)) & 1), 1, 1, lines);
+    }
+  };
+  mesa([[10, 60, 44, 8], [96, 44, 30, 6], [160, 80, 58, 10], [272, 50, 36, 6], [342, 70, 50, 9], [440, 46, 28, 5], [506, 84, 62, 12], [604, 34, 40, 6]], "#c46a90", "#f29cb4", "#aa567e");
+  L.push(strip(c, BG - 64, BG, .2));
+  mesa([[28, 64, 30, 6], [150, 50, 20, 4], [238, 92, 38, 8], [392, 56, 24, 5], [480, 78, 34, 7], [592, 44, 18, 4]], "#8f3f72", "#c8668f", "#732f5e");
+  L.push(strip(c, BG - 40, BG, .45));
+  c = mk(640, BH); p = pen(c);                               // cacti
+  [[70, 18], [200, 14], [334, 20], [452, 15], [578, 17]].forEach(([x, h]) => {
+    const col = "#5c2752", hi = "#80407a";
+    p.r(x, BG - h, 4, h, col); p.r(x, BG - h, 1, h, hi); p.r(x + 1, BG - h - 1, 2, 1, col);
+    p.r(x - 4, BG - h + 6, 4, 2, col); p.r(x - 5, BG - h + 2, 2, 6, col); p.r(x - 5, BG - h + 2, 1, 5, hi);
+    p.r(x + 4, BG - h + 9, 4, 2, col); p.r(x + 7, BG - h + 4, 2, 7, col);
+  });
+  L.push(strip(c, BG - 24, BG, .7));
+  c = mk(640, BH); p = pen(c); r = rng(23);                  // sand with ripples, stones and dry grass
+  p.r(0, BG, 640, 20, "#f0bd6c"); p.r(0, BG, 640, 2, "#fff0b4"); p.r(0, BG + 2, 640, 1, "#f9d68a");
+  for (let i = 0; i < 150; i++) { const x = Math.floor(r() * 640), y = BG + 5 + Math.floor(r() * 14), k = r(); if (k < .5) p.r(x, y, 5, 1, "#dba553"); else if (k < .85) p.r(x, y, 3, 1, "#ffe4a6"); else { p.r(x, y, 4, 3, "#b0652f"); p.r(x, y, 3, 1, "#dc8f4e"); } }
+  for (let i = 0; i < 14; i++) { const x = 20 + i * 45 + Math.floor(r() * 20); p.r(x, BG - 2, 1, 2, "#c98a3f"); p.r(x + 2, BG - 3, 1, 3, "#c98a3f"); p.r(x + 4, BG - 1, 1, 1, "#c98a3f"); }
+  L.push(strip(c, BG - 4, BH, 1));
+  return { sky, L, anim: () => flock("#5a2a66") };
+}
+/* ZONE 2 — the lab: dithered teal wall, portholes, CRT consoles with scanlines, lamp cones, an orange pipe, hazard stripes. */
+function buildLab() {
+  const sky = mk(BW, BH), NW = 648, PW = 54, L = [];
+  pen(sky).r(0, 0, BW, BH, "#124a5c");
+  let c = mk(NW, BH), p = pen(c);
+  bands(c, 16, BG, ["#4ab0bc", "#40a2b0", "#3794a4", "#2e8697", "#27798b"]);
+  for (let i = 0; i < 12; i++) {
+    const x = i * PW;
+    p.r(x, 16, 2, BG - 16, "#1a5f73"); p.r(x + 2, 16, 1, BG - 16, "#76d4da");
+    for (let y = 32; y < 132; y += 14) { p.r(x + 5, y, 1, 1, "#a0e6ea"); p.r(x + PW - 3, y, 1, 1, "#1f6f82"); }
+    if (i % 2 === 0) {                                      // porthole
+      const cx = x + 28, cy = 76;
+      p.disc(cx, cy, 16, "#1a5f73"); p.disc(cx, cy, 14, "#b4dcdc"); p.disc(cx - 1, cy - 1, 13, "#eefcfc"); p.disc(cx, cy, 11, "#1a5f73");
+      p.disc(cx, cy, 10, "#e4fdff", -10, -4); p.disc(cx, cy, 10, "#aef0ff", -3, 3); p.disc(cx, cy, 10, "#6fd6f2", 4, 10);
+      for (let k = 0; k < 6; k++) p.r(cx - 6 + k, cy + 2 - k, 2, 1, "#ffffff");
+      for (let k = 0; k < 3; k++) p.r(cx + k, cy + 5 - k, 2, 1, "#ffffff");
+      for (const [dx, dy] of [[-11, -11], [10, -11], [-11, 10], [10, 10]]) p.r(cx + dx, cy + dy, 1, 1, "#9fc6ce");
+    } else {                                                // ceiling lamp with a dithered light cone, then the console
+      for (let y = 30; y < 134; y += 2) { const hw = 3 + (y - 30) * .17; for (let xx = Math.round(x + 28 - hw); xx <= x + 28 + hw; xx++) if (((xx + y / 2) & 1) === 0) p.r(xx, y, 1, 1, "#86dce0"); }
+      p.r(x + 24, 26, 9, 3, "#124a5c"); p.r(x + 25, 29, 7, 1, "#fff3a0");
+      p.r(x + 13, 50, 31, 46, "#1a5f73"); p.r(x + 13, 50, 31, 1, "#3da2b2"); p.r(x + 13, 95, 31, 1, "#124a5c");
+      p.r(x + 15, 53, 27, 22, "#0e2c36"); for (let y = 54; y < 75; y += 2) p.r(x + 15, y, 27, 1, "#15404c");
+      for (let k = 0; k < 3; k++) p.r(x + 17 + k * 8, 79, 5, 5, "#0e2c36");
+      p.r(x + 17, 88, 23, 3, "#2f9aa8"); p.r(x + 17, 88, 23, 1, "#76d4da");
+    }
+  }
+  p.r(0, 16, NW, 5, "#124a5c"); p.r(0, 20, NW, 1, "#0c3948");
+  p.r(0, 22, NW, 4, "#ff9a3a"); p.r(0, 22, NW, 1, "#ffd4a6"); p.r(0, 25, NW, 1, "#d9741f");
+  for (let i = 0; i < 12; i++) { p.r(i * PW + 26, 21, 4, 6, "#d9741f"); p.r(i * PW + 26, 21, 1, 6, "#ffb86a"); }
+  p.r(0, 134, NW, 26, "#1a6276"); p.r(0, 134, NW, 1, "#5cc2cc"); p.r(0, 135, NW, 1, "#2f9aa8");
+  for (let x = 6; x < NW; x += 18) for (let k = 0; k < 3; k++) p.r(x, 141 + k * 3, 9, 1, "#124a5c");
+  L.push(strip(c, 16, BG, .7));
+  c = mk(NW, BH); p = pen(c);                                // hazard skirting + tiled floor
+  for (let y = 155; y < BG; y++) for (let x = 0; x < NW; x++) p.r(x, y, 1, 1, (x + y) % 12 < 6 ? "#ffd23e" : "#26243a");
+  p.r(0, BG, NW, 20, "#1c3346"); p.r(0, BG, NW, 1, "#c8eef2"); p.r(0, BG + 1, NW, 2, "#2c4d63");
+  for (let x = 0; x < NW; x += 27) p.r(x, BG + 3, 1, 17, "#2f536a");
+  for (let x = 9; x < NW; x += 27) { p.r(x, BG + 7, 8, 1, "#27465c"); p.r(x + 6, BG + 13, 6, 1, "#27465c"); }
+  L.push(strip(c, 155, BH, 1));
+  const anim = () => {                                       // live traces and blinking lamps on the consoles
+    const off = (G.cam * .7 / PX) % NW;
+    for (let i = 1; i < 12; i += 2) {
+      let sx = i * PW - off; if (sx < -PW) sx += NW; if (sx > BW) continue;
+      for (let k = 0; k < 12; k++) P(sx + 16 + k * 2, 64 + Math.round(Math.sin(k * .55 + G.t * 4 + i) * 5), 2, 1, "#5dff9a");
+      ["#ff5a5a", "#ffd23e", "#5dff9a"].forEach((col, k) => { if (Math.floor(G.t * 2 + i + k) % 3 === 0) P(sx + 18 + k * 8, 80, 3, 3, col); });
+    }
+  };
+  return { sky, L, anim };
+}
+/* ZONE 3 — neon city at night (boss arena): starfield, striped sunset disc, two lit skylines, perspective grid floor. */
+function buildNeon() {
+  const sky = skyArt(["#0a0630", "#130a48", "#24106a", "#451688", "#7a2094", "#b82c80", "#f0507a", "#ff8a6a"]), L = [], ant = [], tw = [];
+  let p = pen(sky), c, r = rng(31);
+  for (let i = 0; i < 90; i++) p.r(Math.floor(r() * BW), 17 + Math.floor(r() * 84), 1, 1, ["#ffffff", "#b9c8ff", "#ffd0f0"][i % 3]);
+  for (let i = 0; i < 14; i++) tw.push([8 + Math.floor(r() * 304), 20 + Math.floor(r() * 66)]);
+  const sx = 150, sy = 86, sr = 38, sc = ["#fff36b", "#ffd84a", "#ffb04a", "#ff8a5a", "#ff5a8a", "#ff3da0"];
+  p.dith(sx, sy, 45, "#8a2a9a");
+  for (let dy = -sr; dy <= sr; dy++) {
+    const d = dy - 2; if (d > 0 && d % 8 >= 8 - Math.min(5, 1 + Math.floor(d / 8))) continue;    // the gaps widen toward the horizon
+    const hw = Math.round(Math.sqrt(sr * sr - dy * dy)); p.r(sx - hw, sy + dy, hw * 2 + 1, 1, sc[Math.min(5, Math.floor((dy + sr) / (sr * 2 + 1) * 6))]);
+  }
+  c = mk(640, BH); p = pen(c); r = rng(5);                   // far skyline
+  for (let x = 0; x < 640;) {
+    const w = Math.min(640 - x, 14 + Math.floor(r() * 14)), h = 28 + Math.floor(r() * 44);
+    p.r(x, BG - h, w - 1, h, "#1c1160"); p.r(x, BG - h, w - 1, 1, "#7a5cff");
+    for (let wy = BG - h + 4; wy < BG - 3; wy += 5) for (let wx = x + 2; wx < x + w - 3; wx += 4) if (r() < .45) p.r(wx, wy, 2, 2, r() < .25 ? "#ffd27a" : "#4a3ab0");
+    x += w;
+  }
+  L.push(strip(c, BG - 74, BG, .2));
+  c = mk(640, BH); p = pen(c); r = rng(9);                   // near skyline: lit windows, aerials, rooftop boxes, neon signs
+  for (let x = 0; x < 640;) {
+    const w = Math.min(640 - x, 20 + Math.floor(r() * 17)), h = 24 + Math.floor(r() * 72), top = BG - h;
+    p.r(x, top, w - 2, h, "#2a1878"); p.r(x, top, 1, h, "#4a34b0"); p.r(x, top, w - 2, 1, "#3df0ff");
+    for (let wy = top + 5; wy < BG - 4; wy += 7) for (let wx = x + 3; wx < x + w - 5; wx += 6) p.r(wx, wy, 2, 3, r() < .5 ? ["#ffe27a", "#ff8ac4", "#7ff0ff"][Math.floor(r() * 3)] : "#1f1260");
+    if (r() < .45 && w > 8) { const ax = x + 3 + Math.floor(r() * (w - 8)); p.r(ax, top - 8, 1, 8, "#4a34b0"); ant.push([ax, top - 9]); }
+    else if (w > 14) { p.r(x + 4, top - 3, 7, 3, "#2a1878"); p.r(x + 4, top - 3, 7, 1, "#3df0ff"); }
+    if (r() < .3 && w > 24 && h > 40) { p.r(x + w - 9, top + 6, 4, 20, "#ff3da0"); for (let k = 0; k < 5; k++) p.r(x + w - 8, top + 7 + k * 4, 2, 2, "#ffd0e6"); }
+    x += w;
+  }
+  L.push(strip(c, BG - 108, BG, .45));
+  const anim = () => {
+    tw.forEach(([x, y], i) => { const s = Math.sin(G.t * 3 + i * 1.7); if (s > .2) P(x, y, 1, 1, "#ffffff"); if (s > .9) { P(x - 1, y, 3, 1, "#ffffff"); P(x, y - 1, 1, 3, "#ffffff"); } });   // twinkling stars
+    const off = (G.cam * .45 / PX) % 640;
+    for (const [ax, ay] of ant) {                            // blinking aerial lights
+      let x = ax - off; if (x < -4) x += 640; if (x > BW) continue;
+      if (Math.floor(G.t * 1.5 + ax) % 2) { P(x - 1, ay, 3, 1, "#ff4a5a"); P(x, ay - 1, 1, 3, "#ff4a5a"); } else P(x, ay, 1, 1, "#7a1a30");
+    }
+    ctx.fillStyle = "#120a34"; ctx.fillRect(0, GROUND, W, H - GROUND);                                   // perspective grid floor
+    for (const y of [3, 6, 10, 15]) P(0, BG + y, BW, 1, "#8a2470");
+    const g0 = (G.cam / PX) % 27;
+    for (let i = -1; i < 14; i++) { const x0 = i * 27 - g0; let xa = x0; for (let y = 1; y < 20; y++) { const xb = 160 + (x0 - 160) * (1 + y * .11); P(Math.min(xa, xb), BG + y, Math.max(1, Math.abs(xb - xa)), 1, "#d0349a"); xa = xb; } }
+    P(0, BG, BW, 1, "#ff6ab0");
+  };
+  return { sky, L, anim };
+}
+const ZONES = [buildMeadow(), buildCanyon(), buildLab(), buildNeon()];
+/* Blit one zone: sky, then each strip twice (it wraps) with its edges snapped to real pixels so no seams show. */
+function drawZone(z) {
+  const Z = ZONES[z], snap = v => Math.round(v * SC) / SC;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(Z.sky, 0, 0, W, H);
+  for (const l of Z.L) {
+    const wpx = l.w * PX, off = ((G.cam * l.f + G.t * l.drift) % wpx + wpx) % wpx, y0 = snap(l.y * PX), y1 = snap((l.y + l.h) * PX);
+    for (let k = 0; k < 2; k++) { const a = snap(k * wpx - off), b = snap((k + 1) * wpx - off); if (a < W && b > 0) ctx.drawImage(l.img, a, y0, b - a, y1 - y0); }
+  }
+  Z.anim();
+  ctx.imageSmoothingEnabled = true;
+}
+function drawBG() {
+  drawZone(G.zone);
+  if (G.fade > 0) { ctx.globalAlpha = clamp(G.fade / .8, 0, 1); drawZone(G.prevZone); ctx.globalAlpha = 1; }
+}
+
+/* ============================================================
+   SPRITES (smooth vector art)
+   Every sprite gets the same INK outline, a light/dark two-tone
+   fill and a small white gloss, so the whole cast reads as one set.
+   ============================================================ */
+const J = (a, b) => G.paused ? (a + b) / 2 : R(a, b);       // flicker that freezes while paused
+const vg = (y, h, ...cs) => { const g = ctx.createLinearGradient(0, y, 0, y + h); cs.forEach((c, i) => g.addColorStop(i / (cs.length - 1), c)); return g; };
+const circ = (x, y, r) => { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); };
+const fillC = (x, y, r, c) => { ctx.fillStyle = c; circ(x, y, r); ctx.fill(); };
+const oval = (x, y, rx, ry, c, rot = 0) => { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, TAU); ctx.fill(); };
+const poly = p => { ctx.beginPath(); for (let i = 0; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]); ctx.closePath(); };
+const inkLine = (w = 2.5) => { ctx.strokeStyle = INK; ctx.lineWidth = w; ctx.lineJoin = "round"; ctx.stroke(); };
+function rr(x, y, w, h, r) { r = Math.max(0, Math.min(r, w / 2, h / 2)); ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+const frr = (x, y, w, h, r, c) => { ctx.fillStyle = c; rr(x, y, w, h, r); ctx.fill(); };
+
+/* The bird, coloured by the chosen skin (also used for the shop tiles). flap swings the wing, blink closes the eye. */
+function birdBody(x, y, sk, flap = 0, blink = false) {
+  ctx.fillStyle = sk.crest; poly([x - 11, y - 4, x - 25, y - 10, x - 21, y - 1, x - 27, y + 5, x - 11, y + 6]); ctx.fill(); inkLine(2);    // tail
+  poly([x - 5, y - 12, x - 2, y - 26, x + 3, y - 18, x + 9, y - 24, x + 9, y - 11]); ctx.fill(); inkLine(2);                              // crest
+  fillC(x, y, 17.5, INK); fillC(x, y, 15, sk.shade); fillC(x - 1.2, y - 1.6, 13.2, sk.body);
+  oval(x + 3, y + 7, 8.5, 6.5, sk.belly);
+  ctx.save(); ctx.translate(x - 6, y + 2); ctx.rotate(-.35 + flap * .7); ctx.fillStyle = sk.crest; ctx.beginPath(); ctx.ellipse(-3, 2, 8, 5, 0, 0, TAU); ctx.fill(); inkLine(1.6); ctx.restore();   // wing
+  fillC(x + 6, y - 4, 6.3, INK);                                                                                                           // eye
+  if (blink) { fillC(x + 6, y - 4, 5, sk.body); ctx.strokeStyle = INK; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.moveTo(x + 2, y - 3); ctx.lineTo(x + 10.5, y - 3); ctx.stroke(); }
+  else { fillC(x + 6, y - 4, 5, "#fff"); fillC(x + 8, y - 4, 2.5, INK); fillC(x + 8.8, y - 4.9, .9, "#fff"); }
+  ctx.fillStyle = "#ffab1f"; poly([x + 12, y - 2, x + 26, y + 3, x + 12, y + 8]); ctx.fill(); inkLine(2);                                  // beak
+  ctx.strokeStyle = INK; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(x + 13, y + 3.6); ctx.lineTo(x + 21, y + 3.4); ctx.stroke();
+  oval(x - 5, y - 8, 5, 2.6, "rgba(255,255,255,.5)", -.6);                                                                                 // gloss
+}
+/* The gun under the beak swings to the bird's aim. It grows with the weapon tier; the minigun gets three spinning barrels. */
+function drawGun(b) {
+  const x = b.x, y = b.y, wi = G.weapon, w = WEAPONS[wi], mini = w.k === "mini", len = mini ? 25 : 11 + Math.min(9, wi * .8), th = mini ? 11 : 5.5 + Math.min(3, wi * .25);
+  ctx.save(); ctx.translate(x + 4, y + 9); ctx.rotate(clamp(b.aimS, -1.3, 1.3));
+  if (b.muzzle > 0 && w.k !== "arc") { const f = mini ? 1.5 : 1; ctx.fillStyle = "#ffe14a"; poly([len + 1, 0, len + 7 * f, -5 * f, len + 18 * f, 0, len + 7 * f, 5 * f]); ctx.fill(); ctx.fillStyle = "#fff"; poly([len + 1, 0, len + 5 * f, -2.5 * f, len + 11 * f, 0, len + 5 * f, 2.5 * f]); ctx.fill(); }
+  frr(-4, -th / 2 - 2.2, len + 6.5, th + 4.4, 3.5, INK);
+  if (mini) {
+    frr(-2, -th / 2, 11, th, 2.5, "#6a769c"); frr(-2, -th / 2, 11, 3.5, 2, "#97a3c6");
+    for (let k = 0; k < 3; k++) frr(8, Math.sin(G.t * 38 + k * 2.094) * 3.6 - 1.3, len - 8, 2.6, 1.2, k ? "#c9d6f2" : "#ffffff");
+    frr(len - 3.5, -th / 2, 3.5, th, 1.2, w.c);
+  } else { frr(-2, -th / 2, len + 2, th, 2.5, "#aab6d8"); frr(-2, -th / 2, len + 2, th * .4, 2, "#e6ecfa"); frr(len - 4, -th / 2, 4, th, 1.5, w.c); }
+  ctx.restore();
+}
+function drawBird(b) {
+  const { x, y } = b, fl = flying() && (b === bird || G.coop), sk = SKINS[b === bird ? save.skin : skin2()];
+  if (b.ko) {                                         // knocked-out ghost with its comeback countdown
+    ctx.globalAlpha = .45; birdBody(x, y + Math.sin(G.t * 4) * 4, sk, 0, true); ctx.globalAlpha = 1;
+    ctx.lineCap = "round";
+    for (const [col, lw] of [[INK, 7], ["#9cf58a", 3.5]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(x, y, 31, -Math.PI / 2, -Math.PI / 2 + TAU * clamp(b.koT / 8, 0, 1)); ctx.stroke(); }
+    ctx.lineCap = "butt"; text(String(Math.max(1, Math.ceil(b.koT))), x, y - 38, 18, "#9cf58a");
+    return;
+  }
+  const hgt = clamp((GROUND - y) / 440, 0, 1);                                              // ground shadow shrinks with height
+  oval(x, GROUND + 6, 18 - 8 * hgt, 4.5 - 1.5 * hgt, "rgba(26,24,70," + (.32 - .2 * hgt).toFixed(2) + ")");
+  if (b.inv > 0 && Math.floor(G.t * 20) % 2) ctx.globalAlpha = .4;
+  if (G.turbo > 0 && fl) {                                  // speed lines + aura
+    ctx.strokeStyle = "rgba(255,246,150,.85)"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.beginPath();
+    for (let i = 0; i < (save.low ? 5 : 12); i++) { const ly = y + J(-40, 40), l = J(80, 220); ctx.moveTo(x - 22, ly); ctx.lineTo(x - 22 - l, ly); }
+    ctx.stroke(); ctx.lineCap = "butt"; fillC(x, y, 31, "rgba(255,233,74,.28)");
+  }
+  if (fl) {                                                 // jetpack + flame (gold tank once upgraded)
+    const fh = (holding(b) ? 28 : 13) * (G.turbo > 0 ? 1.8 : 1) * (1 + .08 * save.jet) + J(0, 8), fx = x - 20, fy = y + 15;
+    ctx.fillStyle = "#ff8a1f"; poly([fx - 6, fy, fx + 6, fy, fx, fy + fh]); ctx.fill();
+    ctx.fillStyle = "#ffe14a"; poly([fx - 4, fy, fx + 4, fy, fx, fy + fh * .62]); ctx.fill();
+    ctx.fillStyle = "#fff"; poly([fx - 2, fy, fx + 2, fy, fx, fy + fh * .3]); ctx.fill();
+    frr(x - 27.5, y - 10.5, 15, 27, 5, INK); frr(x - 25, y - 8, 10, 18, 3.5, save.jet >= 3 ? "#ffcf4a" : "#aab6d8"); frr(x - 24, y - 7, 3, 14, 1.5, "rgba(255,255,255,.6)");
+    ctx.fillStyle = "#5a6690"; ctx.fillRect(x - 24, y + 10, 8, 4);
+  }
+  const k = fl ? clamp(-b.vy / 3200, -.08, .11) : 0;      // squash and stretch with vertical speed
+  ctx.save(); ctx.translate(x, y + (fl ? 0 : Math.sin(G.t * 3 + b.n) * 1.2)); ctx.scale(1 - k * .6, 1 + k);
+  birdBody(0, 0, sk, fl ? Math.sin(G.t * 16 + b.n) : 0, (G.t + b.n * .7) % 3.2 < .13);
+  ctx.restore();
+  if (fl) drawGun(b);
+  if (b.ring > 0) {
+    const a = clamp(b.ring, .3, 1), rad = 28 + Math.sin(G.t * 12) * 2;
+    ctx.globalAlpha = a; ctx.strokeStyle = INK; ctx.lineWidth = 7; circ(x, y, rad); ctx.stroke(); ctx.strokeStyle = "#8dff8a"; ctx.lineWidth = 4; ctx.stroke(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  if (G.coop) text("P" + b.n, x, y - 32, 13, b.n === 1 ? "#ffd0d6" : "#cfe8ff");
+}
+/* Boxy robot: steel -> copper -> gold as levels climb. The visor eye scans; the chest lamp turns red when it hunts. */
+function drawRobot(r) {
+  const { x, y } = r, chase = r.mode === "chase";
+  const [body, dark] = r.lv >= 40 ? ["#ffd24a", "#d09a1f"] : r.lv >= 15 ? ["#ff9a5a", "#c8642a"] : ["#9fc0f0", "#6a8ac8"];
+  if (chase) { ctx.fillStyle = "#3dc8ff"; poly([x - 8, y + 18, x + 8, y + 18, x, y + 34 + J(0, 10)]); ctx.fill(); ctx.fillStyle = "#d6f8ff"; poly([x - 4, y + 18, x + 4, y + 18, x, y + 26 + J(0, 5)]); ctx.fill(); }
+  ctx.fillStyle = INK; ctx.fillRect(x - 9, y + 9, 8, 11); ctx.fillRect(x + 1, y + 9, 8, 11); ctx.fillRect(x - 16, y - 4, 6, 13); ctx.fillRect(x + 10, y - 4, 6, 13);
+  ctx.fillStyle = "#5a6690"; ctx.fillRect(x - 7.5, y + 10, 5, 8.5); ctx.fillRect(x + 2.5, y + 10, 5, 8.5);
+  ctx.fillStyle = dark; ctx.fillRect(x - 14.5, y - 2.5, 3, 10); ctx.fillRect(x + 11.5, y - 2.5, 3, 10);
+  frr(x - 11, y - 6, 22, 17, 4, INK); frr(x - 9, y - 4, 18, 13, 3, body); frr(x - 9, y + 5, 18, 4, 2, dark);
+  fillC(x, y + 1, 3.6, INK); fillC(x, y + 1, 2.4, chase ? "#ff4a5a" : "#6dff8a");
+  frr(x - 10, y - 20, 20, 15, 5, INK); frr(x - 8, y - 18, 16, 11, 3.5, "#f2f6ff");
+  frr(x - 6, y - 15.5, 12, 5.5, 2.5, "#2a1a3a"); frr(x - 2 + Math.sin(G.t * 4 + r.x * .1) * 3.5, y - 14.5, 4, 3.5, 1.5, "#ff4a5a");
+  if (r.hp < r.max) { frr(x - 14, y - 30, 28, 7, 3.5, INK); frr(x - 12, y - 28, 24 * clamp(r.hp / r.max, 0, 1), 3, 1.5, "#ff5a5a"); }
+}
+/* Blocks: see-through glass, bevelled sandstone, riveted steel. */
+function drawBlock(b) {
+  const { x, y } = b, S = BS;
+  if (b.mat === "glass") {
+    ctx.fillStyle = "rgba(150,232,255,.62)"; ctx.fillRect(x, y, S, S);
+    ctx.fillStyle = "rgba(255,255,255,.75)"; poly([x + 6, y + 18, x + 18, y + 6, x + 23, y + 6, x + 6, y + 23]); ctx.fill(); poly([x + 6, y + 30, x + 30, y + 6, x + 33, y + 6, x + 6, y + 33]); ctx.fill();
+    ctx.strokeStyle = "#1f6f9a"; ctx.lineWidth = 2.5; ctx.strokeRect(x + 1.25, y + 1.25, S - 2.5, S - 2.5);
+    ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 1.5; ctx.strokeRect(x + 4, y + 4, S - 8, S - 8);
+  } else {
+    const metal = b.mat === "metal", [base, lite, dark] = metal ? ["#8a9ad4", "#c3cdf5", "#5a68a8"] : ["#dcc9a6", "#f4e8cc", "#b09a78"];
+    ctx.fillStyle = base; ctx.fillRect(x, y, S, S);
+    ctx.fillStyle = lite; ctx.fillRect(x, y, S, 5); ctx.fillRect(x, y, 5, S);
+    ctx.fillStyle = dark; ctx.fillRect(x, y + S - 5, S, 5); ctx.fillRect(x + S - 5, y, 5, S);
+    if (metal) { for (const [dx, dy] of [[10, 10], [30, 10], [10, 30], [30, 30]]) { fillC(x + dx, y + dy, 2.8, dark); fillC(x + dx - .7, y + dy - .7, 1.3, lite); } ctx.fillStyle = dark; ctx.fillRect(x + 9, y + 19, 22, 2); }
+    else { ctx.fillStyle = dark; ctx.fillRect(x + 10, y + 12, 5, 3); ctx.fillRect(x + 24, y + 22, 6, 3); ctx.fillRect(x + 13, y + 28, 4, 3); }
+    ctx.strokeStyle = INK; ctx.lineWidth = 2.5; ctx.strokeRect(x + 1.25, y + 1.25, S - 2.5, S - 2.5);
+  }
+  if (b.hp < b.max * .55) { ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath(); ctx.moveTo(x + 6, y + 4); ctx.lineTo(x + 20, y + 22); ctx.lineTo(x + 14, y + 36); ctx.moveTo(x + 20, y + 22); ctx.lineTo(x + 34, y + 28); ctx.stroke(); }
+}
+function drawBubble(b) {
+  const B = BUB[b.type], r = 20 + Math.sin(G.t * 4 + b.p) * 1.5, y = b.y + Math.sin(G.t * 2 + b.p) * 6, pulse = (G.t * .8 + b.p) % 1;
+  ctx.globalAlpha = .55 * (1 - pulse); ctx.strokeStyle = B.c; ctx.lineWidth = 3; circ(b.x, y, r + 4 + pulse * 12); ctx.stroke(); ctx.globalAlpha = 1;
+  orb(b.x, y, r, B.a, B.b); icon(B.i, b.x, y + 1, .82);
+}
+function drawMine(m) {
+  const blink = Math.sin(G.t * 8 + m.p) > 0, { x, y } = m;
+  ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.lineCap = "round"; ctx.beginPath();
+  for (let i = 0; i < 8; i++) { const a = i * TAU / 8 + m.p; ctx.moveTo(x + Math.cos(a) * 10, y + Math.sin(a) * 10); ctx.lineTo(x + Math.cos(a) * 19, y + Math.sin(a) * 19); }
+  ctx.stroke(); ctx.lineCap = "butt";
+  fillC(x, y, 14.5, INK); fillC(x, y, 12, "#4a4470"); fillC(x - 2, y - 2.5, 8.5, "#6e68a0");
+  fillC(x, y, 5.5, INK); fillC(x, y, 4, blink ? "#ff4a5a" : "#7a1a30");
+  if (blink) { ctx.strokeStyle = "rgba(255,74,90,.55)"; ctx.lineWidth = 2; circ(x, y, 8.5); ctx.stroke(); }
+}
+function drawGate(g) {
+  const gy = gateY(g), top = gy - g.gap / 2, bot = gy + g.gap / 2, x = g.x;
+  if (g.pillar) {                                           // wooden posts with a fixed gap
+    for (const [a, b] of [[TOP - 4, top], [bot, GROUND]]) {
+      ctx.fillStyle = INK; ctx.fillRect(x - 22, a, 44, b - a);
+      ctx.fillStyle = "#b9793f"; ctx.fillRect(x - 19.5, a, 39, b - a);
+      ctx.fillStyle = "#dba05c"; ctx.fillRect(x - 19.5, a, 8, b - a);
+      ctx.fillStyle = "#8f5a2a"; ctx.fillRect(x + 11.5, a, 8, b - a);
+      ctx.fillStyle = "rgba(90,50,20,.35)"; for (let yy = a + 14; yy < b - 6; yy += 34) { ctx.fillRect(x - 6, yy, 12, 2.5); ctx.fillRect(x - 14, yy + 15, 9, 2.5); }
+    }
+    for (const yy of [top - 16, bot]) { frr(x - 27, yy, 54, 16, 5, INK); frr(x - 24.5, yy + 2.5, 49, 11, 3, "#7a4a22"); ctx.fillStyle = "#a06a36"; ctx.fillRect(x - 22, yy + 4, 44, 3); }
+    return;
+  }
+  for (const [a, b] of [[TOP - 4, top], [bot, GROUND]]) {    // laser beams: soft halo, red core, hot centre
+    for (const [col, lw] of [["rgba(255,61,85,.3)", 15], ["#ff3d55", 6 + J(-1, 1)], ["#ffd6dc", 2]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(x, a); ctx.lineTo(x, b); ctx.stroke(); }
+  }
+  for (const yy of [top - 10, bot - 2, GROUND - 10, TOP - 1]) { frr(x - 13, yy, 26, 12, 4, INK); frr(x - 11, yy + 2, 22, 8, 3, "#8a94b8"); fillC(x, yy + 6, 2.5, "#ffe14a"); }
+}
+function drawRocket(r) {
+  if (r.st === 1) {                                         // warning sign at the right edge
+    if (r.t > .3 && Math.floor(G.t * 8) % 2) return;
+    const x = G.cam + W - 36, y = r.y;
+    ctx.fillStyle = r.t > .3 ? "#ffd23e" : "#ff4a5a"; poly([x, y - 22, x + 22, y + 17, x - 22, y + 17]); ctx.fill(); inkLine(3.5);
+    frr(x - 2.5, y - 9, 5, 14, 2, INK); fillC(x, y + 10.5, 2.8, INK);
+  } else if (r.st === 2) {
+    const x = r.rx, y = r.y;
+    ctx.fillStyle = "#ff8a1f"; poly([x + 22, y - 7, x + 42 + J(0, 16), y, x + 22, y + 7]); ctx.fill(); ctx.fillStyle = "#ffe14a"; poly([x + 22, y - 4, x + 32 + J(0, 8), y, x + 22, y + 4]); ctx.fill();
+    ctx.fillStyle = "#ff4a5a"; poly([x + 8, y - 8, x + 24, y - 17, x + 22, y - 8]); ctx.fill(); inkLine(2.5); poly([x + 8, y + 8, x + 24, y + 17, x + 22, y + 8]); ctx.fill(); inkLine(2.5);
+    frr(x - 14, y - 10, 38, 20, 5, INK); frr(x - 11.5, y - 7.5, 33, 15, 3, "#eef2fb"); ctx.fillStyle = "#b9c4dc"; ctx.fillRect(x - 11.5, y + 2, 33, 5.5);
+    ctx.fillStyle = "#ff4a5a"; poly([x - 12, y - 9, x - 30, y, x - 12, y + 9]); ctx.fill(); inkLine(2.5);
+  }
+}
+/* ---------- BOSS ART: one routine per design; hull + trim come from the paint job, the eye colour shows the phase ---------- */
+function drawBoss(B) {
+  const { x, y } = B, ph = bossPhase(B), [c1, c2, trim] = B.pal, hit = B.hit > 0, ec = ["#3df0ff", "#ffe14a", "#ff4a5a"][ph];
+  const hull = (top, h) => hit ? "#fff" : vg(top, h, c1, c2);
+  const eye = (ex, ey, r) => {
+    const g = ctx.createRadialGradient(ex, ey, 2, ex, ey, r * 2); g.addColorStop(0, ec + "cc"); g.addColorStop(1, ec + "00");
+    fillC(ex, ey, r * 2, g); fillC(ex, ey, r + 2.5, INK); fillC(ex, ey, r, "#0d0c24");
+    const a = Math.atan2(bird.y - ey, bird.x - ex), px = ex + Math.cos(a) * r * .36, py = ey + Math.sin(a) * r * .36;
+    fillC(px, py, r * .5, ec); fillC(px - r * .15, py - r * .15, r * .16, "#fff");
+  };
+  const aimLine = (hot, ex) => {                             // dashed warning lane across the screen
+    ctx.strokeStyle = "rgba(255,74,90," + (hot ? .5 + .5 * Math.sin(G.t * 50) : .5) + ")"; ctx.lineWidth = hot ? 4 : 2.5;
+    ctx.setLineDash([14, 10]); ctx.beginPath(); ctx.moveTo(G.cam - 20, y); ctx.lineTo(ex, y); ctx.stroke(); ctx.setLineDash([]);
+  };
+  const flame = (fx, fy) => { ctx.fillStyle = "#3dc8ff"; poly([fx - 10, fy, fx + 10, fy, fx, fy + 24 + J(0, 14)]); ctx.fill(); ctx.fillStyle = "#d6f8ff"; poly([fx - 5, fy, fx + 5, fy, fx, fy + 12 + J(0, 8)]); ctx.fill(); };
+  if (B.kind === 0) {                                        // OVERSEER: armoured hex hull, one big eye, twin cannons
+    const m = B.beam, ex = x - 22;
+    if (m) {
+      if (m.t < 1) aimLine(m.t >= .6, ex);
+      else {
+        const x0 = G.cam - 20, wid = ex - x0, h = 34 + J(-4, 4);
+        ctx.fillStyle = "rgba(255,61,85,.35)"; ctx.fillRect(x0, y - h / 2 - 9, wid, h + 18);
+        ctx.fillStyle = "#ff3d55"; ctx.fillRect(x0, y - h / 2, wid, h);
+        ctx.fillStyle = "#fff"; ctx.fillRect(x0, y - 6, wid, 12);
+      }
+    }
+    flame(x - 5, y + 68); flame(x + 30, y + 68);
+    for (const dy of [-52, 37]) { frr(x - 97, y + dy, 46, 15, 4, INK); frr(x - 94, y + dy + 3, 40, 9, 2, "#aab6d8"); ctx.fillStyle = "#6a769c"; ctx.fillRect(x - 94, y + dy + 8, 40, 4); }
+    ctx.fillStyle = hull(y - 70, 140); poly([x - 62, y - 30, x - 26, y - 70, x + 46, y - 70, x + 66, y - 30, x + 66, y + 30, x + 46, y + 70, x - 26, y + 70, x - 62, y + 30]); ctx.fill(); inkLine(4);
+    ctx.fillStyle = "rgba(255,255,255,.16)"; poly([x - 55, y - 30, x - 24, y - 64, x + 16, y - 64, x - 22, y - 30]); ctx.fill();
+    for (const dy of [-63, 51]) { frr(x - 20, y + dy, 62, 12, 4, INK); frr(x - 18, y + dy + 2, 58, 8, 2.5, trim); }
+    frr(x + 38, y - 24, 18, 48, 4, INK); frr(x + 40, y - 22, 14, 44, 2.5, "#aab6d8"); ctx.fillStyle = "#6a769c"; for (let k = 0; k < 4; k++) ctx.fillRect(x + 42, y - 16 + k * 10, 10, 3);
+    eye(ex, y, 21);
+  } else if (B.kind === 1) {                                 // BUZZSAW: spinning toothed disc that rams
+    const c = B.charge; if (c && c.t < .8) aimLine(c.t >= .5, x);
+    const jx = c && c.t >= .5 && c.t < .8 ? J(-4, 4) : 0, spin = G.t * (c ? 16 : 5);
+    ctx.save(); ctx.translate(x + jx, y); ctx.rotate(spin);
+    for (let i = 0; i < 12; i++) { const a = i * TAU / 12; ctx.fillStyle = "#e6ecfa"; poly([Math.cos(a) * 48, Math.sin(a) * 48, Math.cos(a + .2) * 70, Math.sin(a + .2) * 70, Math.cos(a + .44) * 48, Math.sin(a + .44) * 48]); ctx.fill(); inkLine(2.5); }
+    fillC(0, 0, 54.5, INK); fillC(0, 0, 51, hit ? "#fff" : c2); fillC(0, 0, 44, hit ? "#fff" : c1);
+    ctx.strokeStyle = trim; ctx.lineWidth = 5; for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.arc(0, 0, 35, i * 1.571, i * 1.571 + 1); ctx.stroke(); }
+    ctx.restore();
+    oval(x + jx - 14, y - 26, 20, 8, "rgba(255,255,255,.16)", -.5);
+    eye(x + jx, y, 18);
+  } else if (B.kind === 2) {                                 // SKY BOMBER: wide airship that stays high and drops ordnance
+    for (const dy of [-12, 12]) { ctx.fillStyle = "#ff8a1f"; poly([x + 88, y + dy - 7, x + 110 + J(0, 16), y + dy, x + 88, y + dy + 7]); ctx.fill(); ctx.fillStyle = "#ffe14a"; poly([x + 88, y + dy - 4, x + 99 + J(0, 8), y + dy, x + 88, y + dy + 4]); ctx.fill(); }
+    ctx.fillStyle = trim; poly([x + 40, y - 18, x + 86, y - 54, x + 94, y - 10]); ctx.fill(); inkLine(3.5);
+    poly([x - 20, y + 12, x + 30, y + 56, x + 52, y + 12]); ctx.fill(); inkLine(3.5);
+    ctx.fillStyle = hull(y - 32, 64); ctx.beginPath(); ctx.ellipse(x, y, 94, 32, 0, 0, TAU); ctx.fill(); inkLine(4);
+    oval(x - 6, y - 15, 68, 10, "rgba(255,255,255,.17)");
+    ctx.strokeStyle = trim; ctx.lineWidth = 3.5; ctx.beginPath(); ctx.ellipse(x, y + 3, 86, 22, 0, .2, Math.PI - .2); ctx.stroke();
+    ctx.fillStyle = "#9fe8ff"; ctx.beginPath(); ctx.ellipse(x - 34, y - 22, 28, 16, 0, Math.PI, 0); ctx.closePath(); ctx.fill(); inkLine(3);
+    oval(x - 42, y - 30, 9, 4, "rgba(255,255,255,.7)", -.4);
+    for (let i = 0; i < 5; i++) { frr(x - 42 + i * 24, y - 7, 15, 11, 3, INK); frr(x - 40 + i * 24, y - 5, 11, 7, 2, "#ffe27a"); }
+    frr(x - 28, y + 17, 56, 14, 4, INK); frr(x - 25, y + 19.5, 50, 9, 2, "#3a3458");
+    eye(x - 74, y + 2, 10);
+  } else if (B.kind === 3) {                                 // BASTION: core behind two shield plates that swing open
+    flame(x + 10, y + 34);
+    frr(x + 14, y - 30, 38, 60, 6, INK); frr(x + 17, y - 27, 32, 54, 4, "#aab6d8"); ctx.fillStyle = "#6a769c"; for (let k = 0; k < 3; k++) ctx.fillRect(x + 21, y - 16 + k * 14, 24, 4);
+    fillC(x, y, 39, INK); fillC(x, y, 35.5, hull(y - 36, 72)); oval(x - 8, y - 20, 18, 8, "rgba(255,255,255,.18)", -.4);
+    eye(x - 8, y, 16);
+    const off = B.sh * 1.15;                                 // 0 closed (front covered) .. 1.15 swung apart
+    for (const [a0, a1] of [[Math.PI - 1.5 - off, Math.PI - .04 - off], [Math.PI + .04 + off, Math.PI + 1.5 + off]]) {
+      for (const [col, lw, pad] of [[INK, 21, 0], [hit ? "#fff" : "#e6ecfa", 15, 0], [trim, 4, .12]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.arc(x, y, 58, a0 + pad, a1 - pad); ctx.stroke(); }
+    }
+  } else {                                                   // HIVE QUEEN: honeycomb cluster with glowing cells
+    const hex = (cx, cy, r) => { ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = i * TAU / 6; ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); } ctx.closePath(); };
+    for (let i = 0; i < 6; i++) {
+      const a = i * TAU / 6 + TAU / 12, cx = x + Math.cos(a) * 45, cy = y + Math.sin(a) * 45;
+      ctx.fillStyle = hull(cy - 26, 52); hex(cx, cy, 26); ctx.fill(); inkLine(3.5);
+      ctx.strokeStyle = trim; ctx.lineWidth = 2; hex(cx, cy, 18); ctx.stroke();
+      ctx.globalAlpha = .5 + .45 * Math.sin(G.t * 5 + i); fillC(cx, cy, 8, ec); ctx.globalAlpha = 1; fillC(cx - 2.5, cy - 2.5, 2.2, "#fff");
+    }
+    ctx.fillStyle = hull(y - 32, 64); hex(x, y, 32); ctx.fill(); inkLine(4);
+    eye(x, y, 16);
+  }
+}
+/* Cartoon mushroom cloud for the NUKE: a fireball that swells, rises on a stem and fades. */
+function drawNuke(F) {
+  const t = F.t, a = clamp(2.2 - t, 0, 1), rise = Math.min(1, t / .9), x = F.x, top = GROUND - 60 - 230 * rise, cr = 40 + 80 * Math.min(1, t / .7);
+  const puffs = [[-.8, .15, .55], [.8, .15, .55], [-.45, -.25, .6], [.45, -.25, .6], [0, -.05, .75]];
+  ctx.globalAlpha = a;
+  oval(x, GROUND - 4, 90 + 130 * rise, 20, INK); oval(x, GROUND - 4, 86 + 130 * rise, 16, "#ff8a3a");
+  ctx.fillStyle = vg(top, GROUND - top, "#ffcf6a", "#ff5a3a"); poly([x - 24 - 12 * rise, GROUND, x - 16, top + cr * .4, x + 16, top + cr * .4, x + 24 + 12 * rise, GROUND]); ctx.fill(); inkLine(3);
+  for (const [dx, dy, r] of puffs) fillC(x + dx * cr, top + dy * cr, r * cr + 3, INK);
+  for (const [dx, dy, r] of puffs) fillC(x + dx * cr, top + dy * cr, r * cr, t < .4 ? "#fff6c0" : "#ff9a2a");
+  fillC(x - cr * .2, top - cr * .25, cr * .38, "rgba(255,240,170,.85)");
+  ctx.globalAlpha = 1;
+}
+function drawWorld() {
+  if (G.cam < 300) {                                        // launch posts + elastic bands
+    for (const dx of [-19, 9]) { frr(ANCHOR.x + dx - 2.5, ANCHOR.y - 8, 15, GROUND - ANCHOR.y + 10, 4, INK); ctx.fillStyle = "#b9793f"; ctx.fillRect(ANCHOR.x + dx, ANCHOR.y - 5.5, 10, GROUND - ANCHOR.y + 5.5); ctx.fillStyle = "#dba05c"; ctx.fillRect(ANCHOR.x + dx, ANCHOR.y - 5.5, 3.5, GROUND - ANCHOR.y + 5.5); ctx.fillStyle = "#7a4a22"; ctx.fillRect(ANCHOR.x + dx, ANCHOR.y + 6, 10, 4); }
+    if (!flying() && state !== "RESPAWN") {
+      for (const [col, lw] of [[INK, 8], ["#e8344f", 4.5]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(ANCHOR.x - 14, ANCHOR.y + 2); ctx.lineTo(bird.x - 8, bird.y + 2); ctx.moveTo(ANCHOR.x + 14, ANCHOR.y + 2); ctx.lineTo(bird.x - 8, bird.y + 2); ctx.stroke(); }
+      ctx.lineCap = "butt";
+      if (input.drag) {                                     // trajectory preview dots
+        const vx = Math.max(150, (ANCHOR.x - bird.x) * 6.5), vy = (ANCHOR.y - bird.y) * 6.5;
+        for (let t = .08, k = 0; t < 1.2; t += .09, k++) { const px = bird.x + vx * t, py = bird.y + vy * t + 450 * t * t, r = 5 - k * .25; fillC(px, py, r + 2, INK); fillC(px, py, r, "#fff"); }
+      }
+    }
+  }
+  if (!G.daily && G.bestDist0 > 30) {                       // checkered flag where your best run ended
+    const fx = 150 + G.bestDist0 * 10;
+    if (fx > G.cam - 80 && fx < G.cam + W + 80) {
+      frr(fx - 3.5, 300, 7, GROUND - 300, 3, INK); ctx.fillStyle = "#e6ecfa"; ctx.fillRect(fx - 1.5, 302, 3, GROUND - 302);
+      const wv = Math.sin(G.t * 6) * 3;
+      for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) { ctx.fillStyle = (i + j) % 2 ? "#fff" : INK; ctx.fillRect(fx + 3 + i * 11, 302 + j * 10 + wv * i / 4, 11, 10); }
+      text("YOUR BEST", fx + 25, 290, 14, "#ffe14a");
+    }
+  }
+  G.gates.forEach(drawGate);
+  G.blocks.forEach(drawBlock); G.robots.forEach(drawRobot);
+  for (const c of G.coins) if (!c.got) coin(c.x, c.y + Math.sin(G.t * 3 + c.x * .05) * 2, 9, Math.cos(G.t * 5 + c.x * .02));
+  G.bubbles.forEach(drawBubble);
+  for (const z of G.zaps) if (!z.dead) {
+    const dx = Math.cos(z.a) * z.len / 2, dy = Math.sin(z.a) * z.len / 2, pts = [[z.x - dx, z.y - dy]];
+    for (let i = 1; i < 8; i++) pts.push([z.x - dx + dx * 2 * i / 8 + J(-7, 7), z.y - dy + dy * 2 * i / 8 + J(-7, 7)]);
+    pts.push([z.x + dx, z.y + dy]); ctx.lineJoin = "round";
+    for (const [col, lw] of [[INK, 9], [z.col, 4.5], ["#fff", 1.5]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); pts.forEach(p => ctx.lineTo(p[0], p[1])); ctx.stroke(); }
+    for (const s of [-1, 1]) { const nx = z.x + s * dx, ny = z.y + s * dy; fillC(nx, ny, 10.5, INK); fillC(nx, ny, 8, "#c9d6f2"); fillC(nx - 2, ny - 2.5, 3.2, "#fff"); fillC(nx + .5, ny + .5, 3, z.col); }
+    if (z.spin) { fillC(z.x, z.y, 7.5, INK); fillC(z.x, z.y, 5, "#c9d6f2"); }
+  }
+  for (const m of G.mines) if (!m.dead) drawMine(m);
+  G.rockets.forEach(drawRocket);
+  if (G.boss) G.boss.list.forEach(drawBoss);
+  ctx.lineCap = "round";
+  for (const b of G.bolts) {                                // enemy fire: bombs, orbs, lasers
+    if (b.bomb) { fillC(b.x, b.y, 13, INK); fillC(b.x, b.y, 10.5, "#3a3458"); fillC(b.x - 3, b.y - 3.5, 4, "#6e68a0"); ctx.fillStyle = INK; ctx.fillRect(b.x - 2.5, b.y - 15, 5, 5); fillC(b.x, b.y - 17, 4, Math.sin(G.t * 20) > 0 ? "#ff4a5a" : "#ffe14a"); }
+    else if (b.orb) { fillC(b.x, b.y, 10, INK); fillC(b.x, b.y, 8, "#ff3d7a"); fillC(b.x - 1.5, b.y - 1.5, 4.6, "#ffa6c4"); fillC(b.x - 2.5, b.y - 2.5, 1.8, "#fff"); }
+    else for (const [col, lw] of [[INK, 8], ["#ff4a5a", 5], ["#ffc8ce", 1.6]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(b.x, b.y); ctx.lineTo(b.x - b.vx * .03, b.y - b.vy * .03); ctx.stroke(); }
+  }
+  for (const s of G.shots) {                                // the bird's fire: one look per weapon family
+    const k = s.w.k, c = s.w.c;
+    if (k === "bolt" || k === "mini" || k === "rail") {
+      const len = k === "rail" ? .05 : k === "mini" ? .036 : .032, wd = k === "rail" ? 8 : k === "mini" ? 3.2 : 4;
+      for (const [col, lw] of [[INK, wd + 3.5], [c, wd], ["#fff", wd * .4]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x - s.vx * len, s.y - s.vy * len); ctx.stroke(); }
+    } else if (k === "missile") {
+      ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.a);
+      ctx.fillStyle = "#ff8a1f"; poly([-9, -3, -17 - J(0, 6), 0, -9, 3]); ctx.fill();
+      frr(-10, -4.5, 19, 9, 3, INK); frr(-8, -2.5, 13, 5, 1.5, "#f2f6ff"); ctx.fillStyle = "#ff4a5a"; poly([5, -2.5, 11, 0, 5, 2.5]); ctx.fill();
+      ctx.restore();
+    } else if (k === "disc") {
+      const a = G.t * 22 + s.ph * 3; fillC(s.x, s.y, 9, INK); fillC(s.x, s.y, 7, c); fillC(s.x, s.y, 3.2, INK); fillC(s.x + Math.cos(a) * 5, s.y + Math.sin(a) * 5, 1.6, "#fff");
+    } else if (k === "star") {
+      ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(G.t * 12 + s.ph); ctx.fillStyle = c; poly([0, -9, 2.5, -2.5, 9, 0, 2.5, 2.5, 0, 9, -2.5, 2.5, -9, 0, -2.5, -2.5]); ctx.fill(); inkLine(2); fillC(0, 0, 2, "#fff"); ctx.restore();
+    } else {
+      const r = k === "pellet" ? 3.6 : k === "shell" ? 8 : k === "wave" ? 5.5 : 6.5;
+      fillC(s.x, s.y, r + 2, INK); fillC(s.x, s.y, r, k === "shell" ? "#3a3458" : c); fillC(s.x - r * .15, s.y - r * .15, r * .5, k === "shell" ? c : "#fff");
+    }
+  }
+  ctx.lineJoin = "round";
+  for (const a of G.arcs) {                                 // lightning: a fresh jagged path every frame
+    const pts = [[a.x1, a.y1]]; for (let i = 1; i < 6; i++) pts.push([a.x1 + (a.x2 - a.x1) * i / 6 + J(-12, 12), a.y1 + (a.y2 - a.y1) * i / 6 + J(-12, 12)]); pts.push([a.x2, a.y2]);
+    for (const [col, lw] of [[INK, 8], ["#7fe0ff", 4.5], ["#fff", 1.8]]) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); pts.forEach(q => ctx.lineTo(q[0], q[1])); ctx.stroke(); }
+    fillC(a.x2, a.y2, 7, "rgba(191,244,255,.8)");
+  }
+  if (G.nukeFx) drawNuke(G.nukeFx);
+  ctx.lineCap = "butt";
+  for (const r of G.rings) {                                // shockwave rings from explosions
+    const f = 1 - r.life / r.max; ctx.globalAlpha = 1 - f; circ(r.x, r.y, r.r * (.3 + .7 * f));
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 9 * (1 - f) + 1; ctx.stroke(); ctx.strokeStyle = "#ffb04a"; ctx.lineWidth = 3; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  for (const o of G.drones) {
+    fillC(o.x, o.y, 11.5, INK); fillC(o.x, o.y, 9, "#ff7a2a"); fillC(o.x - 2, o.y - 2.5, 5.5, "#ffb06a"); fillC(o.x, o.y, 3.6, INK); fillC(o.x, o.y, 2.1, "#ffe14a");
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(o.x, o.y, 14.5, G.t * 8, G.t * 8 + 2); ctx.stroke(); ctx.beginPath(); ctx.arc(o.x, o.y, 14.5, G.t * 8 + 3.14, G.t * 8 + 5.14); ctx.stroke();
+  }
+  if (state !== "RESPAWN") { for (const b of team().slice().reverse()) drawBird(b); drawWing(); }   // player 1 drawn on top
+  for (const p of G.parts) { ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.col; ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size); }
+  ctx.globalAlpha = 1;
+  for (const t of G.texts) text(t.text, t.x, t.y, 19 + 30 * Math.max(0, t.life - 1.15), t.col, "center", clamp(t.life * 1.6, 0, 1));
+}
+
+function drawWing() {                                    // WINGMAN drones: little green helpers with a spinning rotor
+  for (const d of G.wing) {
+    ctx.save(); ctx.translate(d.x, d.y); ctx.rotate(d.aim); frr(3, -2.5, 11, 5, 2.5, INK); frr(4.5, -1, 8, 2, 1, "#c9d6f2"); ctx.restore();
+    fillC(d.x, d.y, 9.5, INK); fillC(d.x, d.y, 7.5, "#3fcf7a"); fillC(d.x - 2, d.y - 2.5, 3, "#d6ffe6");
+    ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(d.x, d.y - 9); ctx.lineTo(d.x, d.y - 12); ctx.stroke();
+    oval(d.x, d.y - 13, 1 + 10 * Math.abs(Math.sin(G.t * 30 + d.x)), 2, "rgba(255,255,255,.85)");
+  }
+}
+/* ============================================================
+   UI KIT
+   ============================================================ */
+/* Display text: ink outline with a slightly heavier bottom edge, like a sticker. max squeezes long strings to fit. */
+function text(t, x, y, size, col, align = "center", a = 1, max) {
+  ctx.globalAlpha = a; ctx.textAlign = align; ctx.font = size + "px " + F_T; ctx.lineJoin = "round";
+  ctx.strokeStyle = INK; ctx.lineWidth = Math.max(3, size / 5);
+  ctx.strokeText(t, x, y + Math.max(1, size / 14), max); ctx.strokeText(t, x, y, max);
+  ctx.fillStyle = col; ctx.fillText(t, x, y, max); ctx.globalAlpha = 1;
+}
+const center = (t, y, size, col, a = 1, max) => text(t, W / 2, y, size, col, "center", a, max);
+/* Pixel-font micro label (always drawn on a dark plate, so no outline). */
+function small(t, x, y, col, align = "left", size = 10, max) { ctx.textAlign = align; ctx.font = size + "px " + F_S; ctx.fillStyle = col; ctx.fillText(t, x, y, max); }
+const GREEN = ["#a6f55f", "#2fae3c"], ORANGE = ["#ffd95a", "#ff8a1f"], BLUE = ["#8fd0ff", "#2f6fe0"], RED = ["#ff8585", "#d0243f"];
+/* Glossy button with a dark lip underneath. Registers its own click region when enabled. */
+function btn(x, y, w, h, label, cb, pal, size = 22, on = true) {
+  const hot = on && inBox(mouse, { x, y, w, h }), r = Math.min(18, h / 2.6), up = hot ? 2 : 0, c = on ? pal : ["#b4bad2", "#787e98"];
+  if (on) btns.push({ x, y, w, h, cb });
+  frr(x + 1, y + 12, w, h, r, "rgba(26,24,70,.28)");
+  frr(x - 3.5, y - 3.5 - up, w + 7, h + 12.5 + up, r + 3.5, INK);
+  frr(x, y + 5, w, h, r, c[1]); ctx.fillStyle = "rgba(26,24,70,.38)"; ctx.fill();
+  frr(x, y - up, w, h, r, vg(y - up, h, c[0], c[1]));
+  frr(x + 6, y + 4 - up, w - 12, h * .38, r * .7, "rgba(255,255,255," + (hot ? .5 : .34) + ")");
+  text(label, x + w / 2, y + h / 2 + size * .36 - up, size, on ? "#fff" : "#e6e8f2", "center", 1, w - 24);
+}
+/* Small square button that draws its own icon (gear, speaker). */
+function ibtn(x, y, w, h, cb, draw) {
+  const hot = inBox(mouse, { x, y, w, h });
+  btns.push({ x, y, w, h, cb });
+  frr(x - 2.5, y - 2.5, w + 5, h + 5, 10, INK); frr(x, y, w, h, 8, vg(y, h, hot ? "#c4e8ff" : BLUE[0], BLUE[1])); frr(x + 3, y + 2.5, w - 6, h * .34, 5, "rgba(255,255,255,.35)");
+  draw(x + w / 2, y + h / 2);
+}
+function gearIcon(cx, cy) {
+  for (const [col, a, b] of [[INK, 7.5, 7], ["#fff", 4, 3.4]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = a; ctx.beginPath();
+    for (let i = 0; i < 8; i++) { const an = i * TAU / 8; ctx.moveTo(cx + Math.cos(an) * 6.5, cy + Math.sin(an) * 6.5); ctx.lineTo(cx + Math.cos(an) * 10.5, cy + Math.sin(an) * 10.5); }
+    ctx.stroke(); ctx.lineWidth = b; circ(cx, cy, 5.8); ctx.stroke();
+  }
+}
+function speakerIcon(cx, cy) {
+  poly([cx - 11, cy - 4, cx - 6, cy - 4, cx, cy - 9, cx, cy + 9, cx - 6, cy + 4, cx - 11, cy + 4]); ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.lineJoin = "round"; ctx.stroke(); ctx.fillStyle = "#fff"; ctx.fill();
+  ctx.lineCap = "round";
+  for (const [col, lw] of [[INK, 5.5], [save.mute ? "#ffb0b0" : "#fff", 2.6]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath();
+    if (save.mute) { ctx.moveTo(cx + 4, cy - 4.5); ctx.lineTo(cx + 12, cy + 4.5); ctx.moveTo(cx + 12, cy - 4.5); ctx.lineTo(cx + 4, cy + 4.5); }
+    else { ctx.arc(cx + 1, cy, 6, -.9, .9); ctx.moveTo(cx + 1 + Math.cos(.9) * 10.5, cy - Math.sin(.9) * 10.5); ctx.arc(cx + 1, cy, 10.5, -.9, .9); }
+    ctx.stroke();
+  }
+  ctx.lineCap = "butt";
+}
+function panel(x, y, w, h) {
+  frr(x + 2, y + 12, w, h, 22, "rgba(26,24,70,.3)");
+  frr(x - 4.5, y - 4.5, w + 9, h + 9, 25, INK);
+  frr(x, y, w, h, 21, vg(y, h, "#5f92ff", "#2b3fb6"));
+  ctx.strokeStyle = "rgba(255,255,255,.4)"; ctx.lineWidth = 2; rr(x + 5, y + 5, w - 10, h - 10, 16); ctx.stroke();
+}
+/* Blue capsule (home screen counters) and dark capsule (in-game read-outs). */
+function pill(x, y, w, h) { frr(x - 3, y - 3, w + 6, h + 6, h / 2 + 3, INK); frr(x, y, w, h, h / 2, vg(y, h, "#5f92ff", "#2b3fb6")); frr(x + 6, y + 3, w - 12, h * .36, h * .18, "rgba(255,255,255,.28)"); }
+function cap(x, y, w, h) { frr(x, y, w, h, h / 2, "rgba(26,24,70,.8)"); ctx.strokeStyle = "rgba(255,255,255,.3)"; ctx.lineWidth = 1.5; ctx.stroke(); }
+/* Capsule meter. */
+function bar(x, y, w, h, f, c1, c2) {
+  frr(x - 2.5, y - 2.5, w + 5, h + 5, h / 2 + 2.5, INK); frr(x, y, w, h, h / 2, "#2c2a6e");
+  f = clamp(f, 0, 1);
+  if (f > 0) { const fw = Math.max(h, w * f); frr(x, y, fw, h, h / 2, vg(y, h, c1, c2)); frr(x + 3, y + 2, fw - 6, h * .32, h * .16, "rgba(255,255,255,.45)"); }
+}
+/* Coin: spin squashes it sideways for the classic spinning-coin loop. */
+function coin(x, y, r, spin = 1) {
+  const w = Math.max(r * .2, r * Math.abs(spin));
+  oval(x, y, w + 1.8, r + 1.8, INK); oval(x, y, w, r, "#ffb01f"); oval(x - w * .08, y - r * .08, w * .76, r * .76, "#ffe14a"); oval(x - w * .3, y - r * .3, w * .2, r * .3, "#fff7b8");
+}
+/* Glossy ball. */
+function orb(x, y, r, c1, c2) {
+  fillC(x, y, r + 2.5, INK);
+  const g = ctx.createRadialGradient(x - r * .35, y - r * .4, r * .1, x, y, r); g.addColorStop(0, c1); g.addColorStop(1, c2);
+  fillC(x, y, r, g); oval(x - r * .32, y - r * .46, r * .38, r * .2, "rgba(255,255,255,.65)", -.5);
+}
+/* White icons with an ink edge: bolt = weapon, plus = shield, star = power, chev = turbo/speed, flame = jetpack. */
+const STAR = []; for (let i = 0; i < 16; i++) { const a = i * TAU / 16 - Math.PI / 2, r = i % 2 ? 5.5 : 11.5; STAR.push(Math.cos(a) * r, Math.sin(a) * r); }
+const TREF = [];                                           // radiation trefoil for the nuke
+for (let k = 0; k < 3; k++) { const c = -Math.PI / 2 + k * TAU / 3, p = []; for (let j = 0; j <= 6; j++) { const a = c - .52 + j * .1733; p.push(Math.cos(a) * 11.5, Math.sin(a) * 11.5); } for (let j = 6; j >= 0; j--) { const a = c - .52 + j * .1733; p.push(Math.cos(a) * 4.4, Math.sin(a) * 4.4); } TREF.push(p); }
+{ const d = []; for (let j = 0; j < 8; j++) d.push(Math.cos(j * TAU / 8) * 2.6, Math.sin(j * TAU / 8) * 2.6); TREF.push(d); }
+const ring = (n, r1, r2, rot = -Math.PI / 2) => { const p = []; for (let i = 0; i < n * 2; i++) { const a = rot + i * Math.PI / n, r = i % 2 ? r2 : r1; p.push(Math.cos(a) * r, Math.sin(a) * r); } return p; };
+const ICONS = {
+  bolt: [[2, -12, -8, 2, -1, 2, -3, 12, 8, -3, 1, -3]],
+  plus: [[-3.5, -10, 3.5, -10, 3.5, -3.5, 10, -3.5, 10, 3.5, 3.5, 3.5, 3.5, 10, -3.5, 10, -3.5, 3.5, -10, 3.5, -10, -3.5, -3.5, -3.5]],
+  star: [STAR],
+  chev: [[-11, -8, -5, -8, 2, 0, -5, 8, -11, 8, -4, 0], [-1, -8, 5, -8, 12, 0, 5, 8, -1, 8, 6, 0]],
+  flame: [[0, -12, 6, -3, 8, 4, 5, 10, 0, 12, -5, 10, -8, 4, -6, -3]],
+  nuke: TREF,
+  arrow: [[-12, -3, 2, -3, 2, -9, 12, 0, 2, 9, 2, 3, -12, 3]],
+  burst: [ring(10, 12.5, 6.5)],
+  magnet: [[-11, -10, -4, -10, -4, 2, -2.8, 4.8, 0, 6, 2.8, 4.8, 4, 2, 4, -10, 11, -10, 11, 2, 8.5, 8.5, 0, 12, -8.5, 8.5, -11, 2]],
+  shield: [[0, -12, 10, -8, 10, 1, 0, 12, -10, 1, -10, -8]],
+  fan: [[-10, 0, 11, -11, 12, -6], [-10, 0, 12, -2, 12, 2], [-10, 0, 12, 6, 11, 11]],
+  drone: [[-12, -10, 12, -10, 12, -7, -12, -7], [-1.5, -8, 1.5, -8, 1.5, -4, -1.5, -4], ring(4, 8, 8, 0).map((v, i) => i % 2 ? v + 3 : v)],
+  drop: [[0, -12, 6, -2, 8, 4, 5, 10, 0, 12, -5, 10, -8, 4, -6, -2]],
+  heart: [[0, -4, 4, -10, 10, -10, 12, -4, 10, 2, 0, 12, -10, 2, -12, -4, -10, -10, -4, -10]],
+  lock: [[-8, -1, 8, -1, 8, 10, -8, 10], [-6, -1, -6, -6, -3, -10, 3, -10, 6, -6, 6, -1, 3.5, -1, 3.5, -5.5, 2, -7.5, -2, -7.5, -3.5, -5.5, -3.5, -1]]
+};
+function icon(k, x, y, s = 1) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s); ctx.lineJoin = "round";
+  for (const p of ICONS[k]) { poly(p); ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.stroke(); }
+  ctx.fillStyle = "#fff"; for (const p of ICONS[k]) { poly(p); ctx.fill(); }
+  ctx.restore();
+}
+function chipIcon(c, x, y, s = 1) { if (c.icon === "coin") coin(x, y, 11 * s, 1); else icon(c.icon, x, y, s); }
+/* Centered word-wrap in the pixel face. */
+function wrap(t, cx, y, maxW, lh, col, size = 12) {
+  ctx.font = size + "px " + F_S; let line = "", yy = y;
+  for (const w of t.split(" ")) { const tst = line ? line + " " + w : w; if (line && ctx.measureText(tst).width > maxW) { small(line, cx, yy, col, "center", size); line = w; yy += lh; } else line = tst; }
+  if (line) small(line, cx, yy, col, "center", size);
+}
+/* Ribbon banner with notched tails. */
+const RIB = { blue: ["#7fbcff", "#2a5fd8"], red: RED, gold: ["#ffe96b", "#f09a1f"] };
+function ribbon(t, y, kind, a = 1, size = 22) {
+  ctx.font = size + "px " + F_T;
+  const w = Math.min(780, ctx.measureText(t).width + 60), x = W / 2 - w / 2, h = size + 18, c = RIB[kind];
+  ctx.globalAlpha = a;
+  for (const s of [-1, 1]) {
+    const ex = W / 2 + s * w / 2;
+    ctx.fillStyle = c[1]; poly([ex - s * 14, y + 6, ex + s * 22, y + 6, ex + s * 11, y + 6 + h / 2, ex + s * 22, y + 6 + h, ex - s * 14, y + 6 + h]); ctx.fill();
+    ctx.fillStyle = "rgba(26,24,70,.3)"; ctx.fill(); inkLine(3);
+  }
+  frr(x - 3.5, y - 3.5, w + 7, h + 7, 10, INK); frr(x, y, w, h, 7, vg(y, h, c[0], c[1])); frr(x + 5, y + 3, w - 10, h * .36, 5, "rgba(255,255,255,.3)");
+  ctx.globalAlpha = 1; text(t, W / 2, y + h / 2 + size * .36, size, "#fff", "center", a, w - 32);
+}
+/* Starburst sticker for the home screen. */
+function badge(x, y, rot, pal, big, sub) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath(); for (let i = 0; i < 28; i++) { const a = i * TAU / 28, r = i % 2 ? 47 : 58; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); } ctx.closePath();
+  ctx.fillStyle = vg(-58, 116, pal[0], pal[1]); ctx.fill(); inkLine(4);
+  text(big, 0, 6, 38, "#fff"); text(sub, 0, 27, 15, "#ffe98a", "center", 1, 86);
+  ctx.restore();
+}
+
+/* ============================================================
+   SCREENS
+   ============================================================ */
+/* HUD: status bar on top, loadout strip along the ground. */
+function hud() {
+  ctx.fillStyle = vg(0, TOP - 4, "#4f6ae8", "#2c3cae", "#1d2684"); ctx.fillRect(0, 0, W, TOP - 4);
+  ctx.fillStyle = "rgba(255,255,255,.15)"; ctx.fillRect(0, 0, W, 17);
+  ctx.fillStyle = "#ffd23e"; ctx.fillRect(0, TOP - 4, W, 2.5); ctx.fillStyle = INK; ctx.fillRect(0, TOP - 1.5, W, 2.5);
+  const sep = x => { ctx.fillStyle = "rgba(26,24,70,.55)"; ctx.fillRect(x, 8, 2, 28); ctx.fillStyle = "rgba(255,255,255,.18)"; ctx.fillRect(x + 2, 8, 1, 28); };
+  /* shield: one bar solo, two slim bars with two players */
+  ctx.fillStyle = "#6fc8ff"; poly([24, 10, 35, 14, 35, 24, 24, 36, 13, 24, 13, 14]); ctx.fill(); inkLine(2.5);
+  ctx.fillStyle = "rgba(255,255,255,.65)"; poly([24, 13.5, 24, 32, 16.5, 23, 16.5, 16]); ctx.fill();
+  const shBar = (b, y, h, fs) => {
+    const sh = Math.max(0, Math.round(b.shield)), low = sh <= 25 && Math.sin(G.t * 10) > 0;
+    const back = b.ko && G.coop && state !== "RESPAWN";
+    const sc = back ? ["#b9bfd8", "#6a7098"] : sh > 50 ? GREEN : sh > 25 ? ["#ffe96b", "#f0a81f"] : low ? ["#ffc8c8", "#ff5a5a"] : RED;
+    bar(46, y, 146, h, back ? 1 - b.koT / 8 : sh / 100, sc[0], sc[1]);
+    text(back ? "P" + b.n + " BACK IN " + Math.max(1, Math.ceil(b.koT)) : (G.coop ? "P" + b.n + "  " : "") + sh + "%", 119, y + h / 2 + fs * .38, fs, "#fff", "center", 1, 140);
+  };
+  if (G.coop) { shBar(bird, 8, 12, 10); shBar(bird2, 26, 12, 10); } else shBar(bird, 15, 16, 12);
+  if (flying() && !G.paused && !G.draft && alive().some(b => b.shield <= 25) && (G.beat -= 1 / 60) <= 0) { G.beat = .9; tone(62, .14, "sine", .2, 40); tone(58, .14, "sine", .15, 38, .17); }   // heartbeat
+  sep(203);
+  /* coin bank */
+  coin(224, 23, 10); text(String(save.coins), 240, 29.5, 18, "#ffe14a", "left", 1, 62);
+  sep(311);
+  /* level + progress */
+  const bossLvl = G.level % BOSS_EVERY === 0;
+  text(G.boss ? "BOSS FIGHT!" : "LEVEL " + G.level + "/" + MAX_LVL, 321, 29, 16, G.boss ? "#ffb3bd" : "#fff", "left", 1, 112);
+  bar(444, 15, 118, 16, G.boss ? 1 : G.prog / LVL_LEN, ...(G.boss ? RED : bossLvl ? ["#ffc46b", "#f0701f"] : ["#8ff0ff", "#1fa8e0"]));
+  if (bossLvl && !G.boss) text("BOSS NEXT", 503, 27.5, 11, "#fff", "center", 1, 104);
+  sep(573);
+  small("SCORE", 583, 27, "#b9cfff"); text(String(G.score), 628, 29.5, 18, "#fff", "left", 1, 92);
+  sep(730);
+  small("BEST", 740, 27, "#b9cfff"); text(String(Math.max(save.best, G.score)), 778, 29, 15, "#ffc4ec", "left", 1, 90);
+  ibtn(914, 6, 34, 32, pause, gearIcon);                    // gear = pause / settings
+  /* loadout strip on the ground: weapon (number = step in the arsenal) + power, turbo, speed */
+  const fl = clamp(G.wFlash, 0, 1), wp = WEAPONS[G.weapon];
+  cap(10, 494, 276, 36);
+  if (fl > 0) { ctx.globalAlpha = fl; ctx.strokeStyle = "#ffe14a"; ctx.lineWidth = 3; rr(10, 494, 276, 36, 18); ctx.stroke(); ctx.globalAlpha = 1; }   // gold flash on a new weapon
+  orb(30, 512, 11, BUB.blue.a, BUB.blue.b); text(String(G.weapon + 1), 30, 516.5, 12, "#fff", "center", 1, 17);
+  text(wp.name, 48, 517.5, 15 + fl * 3, fl > 0 ? "#fff3a0" : "#b0e0ff", "left", 1, 136);
+  small("POWER", 192, 516.5, "#ffd08a"); text("x" + (1 + .5 * G.dmgLvl).toFixed(1), 276, 517.5, 15, "#ffb04a", "right", 1, 42);
+  cap(296, 494, 158, 36); small("TURBO", 312, 516.5, "#fff0a0"); bar(358, 506, 82, 12, G.turbo > 0 ? G.turbo / G.turboMax : 0, "#fff38a", "#f0a81f");
+  const nk = G.nukes > 0 && !G.nukeFx;                      // nuke button: tap it or press N
+  btns.push({ x: 464, y: 494, w: 152, h: 36, cb: nuke });
+  cap(464, 494, 152, 36);
+  if (nk && flying()) { ctx.strokeStyle = "rgba(255,90,120," + (.5 + .5 * Math.sin(G.t * 6)).toFixed(2) + ")"; ctx.lineWidth = 2.5; rr(464, 494, 152, 36, 18); ctx.stroke(); }
+  ctx.globalAlpha = nk ? 1 : .45; orb(484, 512, 11, BUB.nuke.a, BUB.nuke.b); icon("nuke", 484, 512.5, .5); ctx.globalAlpha = 1;
+  text("NUKE x" + G.nukes, 502, 517.5, 15, nk ? "#ffc0cc" : "#9aa0c0", "left", 1, 78); small("[N]", 604, 516.5, "#cfd6ff", "right");
+  if (G.combo >= 2 && G.comboT > 0) {                       // combo read-out with its countdown
+    const m = Math.min(5, 1 + Math.floor(G.combo / 4));
+    cap(626, 494, 192, 36); text("COMBO " + G.combo, 640, 517.5, 15, "#fff", "left", 1, 92);
+    bar(736, 507, 40, 10, G.comboT / 2.5, "#ffc0d0", "#ff4a7a");
+    text("x" + m, 808, 518.5, 17, m > 1 ? "#ff9ab0" : "#cfd6ff", "right", 1, 28);
+  }
+  cap(828, 494, 122, 36); small("CHIP", 842, 516.5, "#e2c8ff"); bar(880, 506, 56, 12, G.xp / G.xpNeed, "#f0dcff", "#8a4ae0");   // kills fill it; full = pick a chip
+  let n = 0;                                                // installed chips, top right, newest rows below
+  for (const c of CHIPS) {
+    const l = chip(c.id); if (!l) continue;
+    const x = W - 22 - (n % 7) * 27, y = 68 + Math.floor(n / 7) * 28; n++;
+    orb(x, y, 11, "#ffffff", c.c); chipIcon(c, x, y + .5, .5);
+    if (c.max > 1) { fillC(x + 9, y + 8, 6.5, INK); small(String(l), x + 9, y + 11.5, "#fff", "center", 8); }
+  }
+}
+function overlays() {
+  if (G.flash > 0) {                                        // hit: red vignette
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * .25, W / 2, H / 2, H * .9), a = clamp(G.flash * 3.2, 0, .8);
+    g.addColorStop(0, "rgba(255,40,70,0)"); g.addColorStop(1, "rgba(255,40,70," + a.toFixed(2) + ")"); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  const B = G.boss;
+  if (B) {                                                  // boss health bar for the whole group
+    const fr = B.list.reduce((a, u) => a + u.hp, 0) / B.max, pc = [["#8ff0ff", "#1fa8e0"], ["#ffe96b", "#f0a81f"], RED][fr > .66 ? 0 : fr > .33 ? 1 : 2];
+    bar(230, 58, 500, 14, fr, pc[0], pc[1]);
+    ctx.fillStyle = INK; ctx.fillRect(230 + 500 / 3 - 1.5, 58, 3, 14); ctx.fillRect(230 + 1000 / 3 - 1.5, 58, 3, 14);
+    const shut = B.kind === 3 && B.list.every(u => u.open <= 0 && u.dying <= 0);
+    text(B.name + (shut ? "   SHIELD UP - WAIT FOR IT TO OPEN" : ""), W / 2, 95, 15, shut ? "#dfe6f5" : "#fff", "center", 1, 560);
+  }
+  if (G.banner > 0) ribbon(G.bannerText, B ? 106 : 64, G.bannerKind, clamp(G.banner * 2, 0, 1));
+  if (G.intro > 0 && B) {                                  // boss intro: letterbox bars, a name card and one tip
+    const t = 2.8 - G.intro, a = clamp(Math.min(t * 3, G.intro * 2.5), 0, 1), bh = 46 * a, sx = W / 2 + Math.pow(1 - Math.min(1, t * 2.2), 3) * 700;
+    ctx.fillStyle = "rgba(8,6,28,.9)"; ctx.fillRect(0, TOP, W, bh); ctx.fillRect(0, GROUND - bh, W, bh);
+    text("WARNING", sx, 196, 26, "#ff5a6e", "center", a); text(B.name, sx, 254, 54, "#fff", "center", a, 840);
+    ctx.globalAlpha = a; small(["DODGE THE RED BEAM LANE", "MOVE WHEN IT LINES UP TO RAM YOU", "WATCH THE SKY FOR BOMBS", "SHOOT WHILE ITS SHIELD IS OPEN", "FLY THROUGH THE GAPS IN ITS WALLS"][B.kind], sx, 286, "#ffd0d6", "center", 12, 600); ctx.globalAlpha = 1;
+  }
+  if (G.zoneT > 0 && !B) {                                 // zone title when the scenery changes
+    const a = clamp(Math.min(G.zoneT, 2.6 - G.zoneT) * 2.5, 0, 1);
+    text(["SUNNY MEADOW", "SUNSET CANYON", "THE LAB"][G.zone] || "", W / 2, 162, 34, "#fff", "center", a);
+  }
+  if (flying() && alive().some(b => b.shield <= 25)) {   // low shield: a slow red pulse at the edges
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * .35, W / 2, H / 2, H * .95), a = (save.low ? .12 : .28) * (.5 + .5 * Math.sin(G.t * 7));
+    g.addColorStop(0, "rgba(255,40,70,0)"); g.addColorStop(1, "rgba(255,40,70," + a.toFixed(2) + ")"); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  if (G.chasers > 0 && state === "PURSUIT") {
+    cap(10, 56, 196, 26); ctx.fillStyle = "#ff5a6e"; poly([22, 69, 34, 62, 34, 76]); ctx.fill();
+    text(G.chasers + (G.chasers > 1 ? " ROBOTS" : " ROBOT") + " BEHIND YOU", 42, 74, 12.5, "#ffc0c8", "left", 1, 154);
+  }
+  if (state === "CATAPULT") {                               // how to play, with the four bubbles explained
+    text("READY?", W / 2, 150 + Math.sin(G.t * 3) * 3, 62, "#ffe14a");
+    text("The machines took over the sky. Take it back!", W / 2, 236, 18, "#fff", "center", 1, 600);
+    frr(190, 370, 606, 102, 20, "rgba(26,24,70,.8)");
+    text("Drag the bird back and let go to launch!", 493, 398, 19, "#fff", "center", 1, 570);
+    text(G.coop ? "P1 holds W or SPACE, P2 holds UP. Touchscreen: left half P1, right half P2." : "Hold the mouse, a finger or SPACE to fly. Guns fire on their own.", 493, 421, 14, "#cfe6ff", "center", 1, 570);
+    if (G.daily) text("DAILY CHALLENGE  " + today(), W / 2, 202, 20, "#ffe14a");
+    [["blue", "NEXT WEAPON"], ["green", "SHIELD"], ["orange", "POWER"], ["yellow", "TURBO"], ["nuke", "NUKE (N)"]].forEach(([k, label], i) => {
+      const x = 222 + i * 116; orb(x, 448, 9, BUB[k].a, BUB[k].b); icon(BUB[k].i, x, 448.5, .45); text(label, x + 15, 452.5, 12.5, "#fff", "left", 1, 90);
+    });
+  } else if (flying() && G.air < 6) text("Hold to fly up!", 641, H - 14, 18, "#fff", "center", clamp(6 - G.air, 0, 1));
+  if (state === "RESPAWN") {                                // results card: one key to go again
+    ctx.fillStyle = "rgba(26,24,70," + clamp(1.7 - G.timer * .5, 0, .6).toFixed(2) + ")"; ctx.fillRect(0, 0, W, H);
+    panel(250, 92, 460, 384);
+    center(G.daily ? "DAILY RUN OVER" : "GAME OVER", 150, G.daily ? 40 : 50, "#ff7a7a", 1, 420);
+    center("Level " + G.level + "     Score " + G.score, 190, 21, "#fff", 1, 420);
+    const s = "+" + G.runCoins + " coins"; ctx.font = "26px " + F_T; const tw = Math.min(260, ctx.measureText(s).width);
+    coin(W / 2 + 16 - tw / 2 - 20, 220, 12, Math.cos(G.t * 5)); text(s, W / 2 + 16, 229, 26, "#ffe14a", "center", 1, 260);
+    small("ROBOTS " + G.kills + "   BOSSES " + G.bossK + "   CHIPS " + G.chipN + "   BEST COMBO x" + G.comboMax + "   WEAPON " + (G.weapon + 1) + "/" + WEAPONS.length, W / 2, 256, "#d6e4ff", "center", 10, 420);
+    const ref = G.daily ? G.dBest0 : G.best0, gap = ref - G.score;
+    if (G.score > ref && G.score > 0) center(G.daily ? "NEW DAILY BEST!" : "NEW BEST!", 292, 26, "#a6f55f");
+    else if (gap > 0 && gap <= ref * .25) center("SO CLOSE! " + gap + " short of your best", 290, 19, "#ffe14a", 1, 420);
+    else center(G.daily ? "Today's best " + save.dBest : "Best " + save.best, 290, 19, "#cfe0ff", 1, 420);
+    const rk = hofRank();
+    if (HOF.db && HOF.uid && !save.ini && !HOF.readOnly && G.score > 0 && G.timer < 2.6 && G.copyT <= 0) btn(292, 300, 376, 32, "ADD MY SCORE TO THE HALL OF FAME", () => openIni(postScore), GOLD, 15);
+    else {
+      frr(282, 304, 396, 30, 15, "rgba(26,24,70,.55)");
+      const cm = G.copyT > 0 ? (G.copyOk === true ? "COPIED! PASTE IT TO A FRIEND" : G.copyOk === false ? "COPY BLOCKED. READ THE CODE OUT LOUD!" : "COPYING...") : rk ? "HALL OF FAME:  " + rk : "CHALLENGE CODE:  " + code();
+      small(cm, W / 2, 324, G.copyT > 0 ? (G.copyOk ? "#a6f55f" : "#ffe98a") : rk ? "#a6f55f" : "#ffe98a", "center", 11, 380);
+    }
+    const ok = G.timer < 2.6;
+    btn(272, 350, 140, 48, "RETRY", retry, GREEN, 24, ok);
+    btn(424, 350, 112, 48, "SHARE", share, BLUE, 20, ok);
+    btn(548, 350, 140, 48, "HOME", goHome, ORANGE, 24, ok);
+    small(ok ? "SPACE = RETRY     C = COPY CODE     H = HOME" : "TOP LEVEL REACHED: " + save.top, W / 2, 440, "#b9cfff", "center", 10, 420);
+  }
+}
+/* CONTROLS: every key and touch on one card. Opens from the home screen and the pause menu. */
+let helpOn = false;
+function helpKey(e) {
+  if (!helpOn) return false;
+  if (!e.repeat && ["Escape", "Enter", "Space", "KeyP"].includes(e.code)) { helpOn = false; sfx.click(); }
+  return true;
+}
+function keycap(x, y, k) {                             // one keyboard key; UP, LEFT and RIGHT draw arrows
+  ctx.font = "10px " + F_S;
+  const arrow = k === "UP" || k === "LEFT" || k === "RIGHT", w = arrow ? 30 : Math.max(30, ctx.measureText(k).width + 18);
+  frr(x - 2, y - 2, w + 4, 30, 8, INK); frr(x, y + 3, w, 24, 6, "#8f9cc8"); frr(x, y, w, 23, 6, "#f4f7ff");
+  if (arrow) {
+    const cx = x + w / 2, cy = y + 11.5; ctx.fillStyle = INK;
+    poly(k === "UP" ? [cx - 6, cy + 4, cx + 6, cy + 4, cx, cy - 5] : k === "LEFT" ? [cx + 4, cy - 6, cx + 4, cy + 6, cx - 5, cy] : [cx - 4, cy - 6, cx - 4, cy + 6, cx + 5, cy]); ctx.fill();
+  } else small(k, x + w / 2, y + 16, INK, "center", 10);
+  return x + w + 7;
+}
+function drawHelp() {
+  ctx.fillStyle = "rgba(14,12,48,.8)"; ctx.fillRect(0, 0, W, H);
+  panel(80, 24, 800, 492);
+  text("CONTROLS", 108, 72, 34, "#ffe14a", "left", 1, 280);
+  small("HOLD TO FLY, LET GO TO FALL. YOUR GUNS AIM AND FIRE BY THEMSELVES.", 852, 66, "#d6e4ff", "right", 10, 460);
+  const col = (x, title, rows) => {
+    text(title, x, 110, 17, "#fff", "left", 1, 360);
+    rows.forEach(([keys, what], i) => {
+      const y = 122 + i * 36; let kx = x;
+      for (const k of keys) kx = keycap(kx, y, k);
+      small(what, x + 150, y + 16, "#e6ecff", "left", 11, 224);
+    });
+  };
+  col(108, "FLYING", [[["SPACE", "W", "UP"], "HOLD TO FLY UP"], [["MOUSE", "TOUCH"], "OR HOLD ANYWHERE"], [["DRAG"], "PULL THE BIRD BACK TO LAUNCH"],
+                      [["N"], "SET OFF A NUKE"], [["P", "ESC"], "PAUSE THE GAME"], [["M"], "SOUND ON OR OFF"]]);
+  col(492, "2 PLAYERS AND MENUS", [[["W", "SPACE"], "PLAYER 1 FLIES"], [["UP"], "PLAYER 2 FLIES"], [["TOUCH"], "LEFT HALF P1, RIGHT HALF P2"],
+                                   [["1", "2", "3"], "PICK A CHIP CARD"], [["LEFT", "RIGHT", "ENTER"], "OR CHOOSE, THEN CONFIRM"], [["SPACE", "H"], "AFTER A RUN: RETRY OR HOME"]]);
+  text("BUBBLES", 108, 358, 17, "#fff", "left", 1, 200);
+  [["blue", "NEXT WEAPON"], ["green", "SHIELD + REVIVE"], ["orange", "MORE POWER"], ["yellow", "TURBO SMASH"], ["nuke", "+1 NUKE"]].forEach(([k, label], i) => {
+    const x = 124 + i * 148; orb(x, 384, 12, BUB[k].a, BUB[k].b); icon(BUB[k].i, x, 384.5, .58); small(label, x + 20, 389, "#fff", "left", 10, 118);
+  });
+  small("DODGE ZAPPERS, LASER GATES, MINES AND ROCKETS. TURBO SMASHES RIGHT THROUGH THEM.", W / 2, 428, "#ffd8a8", "center", 10, 740);
+  btn(400, 446, 160, 40, "GOT IT", () => { helpOn = false; sfx.click(); }, GREEN, 22);
+}
+/* HALL OF FAME screen: today's daily board, the all-time board, and this device's own runs. */
+function drawHof() {
+  ctx.fillStyle = "rgba(26,24,70,.6)"; ctx.fillRect(0, 0, W, H);
+  panel(100, 30, 760, 482);
+  text("HALL OF FAME", 128, 80, 32, "#ffe14a", "left", 1, 300);
+  ["TODAY'S DAILY", "ALL-TIME", "THIS DEVICE"].forEach((t, i) => {
+    const x = 452 + i * 132, on = HOF.tab === i;
+    btns.push({ x, y: 50, w: 124, h: 34, cb: () => { HOF.tab = i; sfx.click(); } });
+    frr(x - 2.5, 48.5, 129, 39, 12, INK); frr(x, 51, 124, 34, 10, on ? vg(51, 34, "#fff38a", "#f0a81f") : vg(51, 34, "#7fa6ff", "#2b3fb6"));
+    text(t, x + 62, 73, 13, "#fff", "center", 1, 112);
+  });
+  const T = HOF.tab, msg = (a, b) => { center(a, 230, 20, "#fff", 1, 680); if (b) small(b, W / 2, 262, "#cfd6ff", "center", 10, 680); };
+  const rows = T === 0 ? HOF.day.map(r => ({ id: r.id, i: r.i, s: r.ds, l: r.dl })) : T === 1 ? HOF.top
+             : save.runs.map(r => ({ i: save.ini || "YOU", s: r.s, l: r.l, c: r.c, m: r.m, d: r.d, local: true }));
+  if (T < 2 && !HOF.db) msg("THE SHARED BOARD ISN'T AVAILABLE HERE", "OPEN THE GAME FROM ITS CLAUDE LINK WHILE SIGNED IN. YOUR OWN RUNS ARE UNDER THIS DEVICE.");
+  else if (T < 2 && HOF.loading && !rows.length) msg(HOF.err || "LOADING...", "");
+  else if (!rows.length && T < 2 && HOF.err) msg("CAN'T REACH THE LEADERBOARD RIGHT NOW", "YOUR SCORES ARE SAVED ON THIS DEVICE AND WILL POST WHEN YOU'RE BACK ONLINE.");
+  else if (!rows.length) msg(T === 0 ? "NO DAILY SCORES YET TODAY" : T === 1 ? "NO SCORES YET" : "NO RUNS ON THIS DEVICE YET",
+                             T === 0 ? "PLAY THE DAILY CHALLENGE AND TAKE FIRST PLACE!" : "FINISH A RUN TO GET ON THE BOARD!");
+  rows.slice(0, 10).forEach((r, k) => {
+    const y = 100 + k * 30, me = r.id && r.id === HOF.uid, medal = ["#ffd23e", "#dfe6f5", "#f0a06a"][k];
+    frr(124, y, 712, 26, 9, me ? "rgba(255,225,74,.32)" : k % 2 ? "rgba(255,255,255,.07)" : "rgba(255,255,255,.14)");
+    if (medal) { fillC(150, y + 13, 11.5, INK); fillC(150, y + 13, 9.5, medal); }
+    text(String(k + 1), 150, y + 18.5, 13, medal ? INK : "#fff");
+    text(r.i, 180, y + 20.5, 19, me ? "#ffe98a" : "#fff", "left", 1, 70);
+    const tags = r.local ? (r.m ? "DAILY  " : "") + (r.c ? "2 PLAYERS  " : "") + r.d.slice(5).replace("-", "/") : (me ? "YOU  " : "") + (r.c ? "2 PLAYERS" : "");
+    small(tags, 252, y + 17.5, me ? "#ffe98a" : "#cfd6ff", "left", 10, 280);
+    const armed = HOF.arm === r.id && performance.now() - HOF.armT < 3000;
+    small(armed ? "TAP X AGAIN TO REMOVE" : "LEVEL " + r.l, 560, y + 17.5, armed ? "#ffb0b8" : "#cfd6ff", "left", 10, 170);
+    text(String(r.s), 796, y + 20.5, 19, "#fff", "right", 1, 150);
+    if (HOF.canMod && r.id && T < 2) {
+      btns.push({ x: 804, y, w: 30, h: 26, cb: () => modRow(r.id) });
+      frr(808, y + 3, 24, 20, 6, armed ? "#ff4a5a" : "rgba(26,24,70,.6)"); small("X", 820, y + 17.5, "#fff", "center");
+    }
+  });
+  const st = T === 2 ? "YOUR 10 BEST RUNS ON THIS DEVICE" : HOF.err ? "OFFLINE: YOUR SCORES WILL POST WHEN YOU'RE BACK ONLINE"
+           : !HOF.uid ? "SIGN IN TO POST YOUR SCORES" : save.ini ? "YOUR BEST SCORES POST BY THEMSELVES AFTER EVERY RUN" : "PICK YOUR INITIALS TO JOIN THE BOARD";
+  small(st, 128, 430, "#d6e4ff", "left", 10, 470);
+  btn(616, 410, 220, 34, save.ini ? "INITIALS: " + save.ini : "SET INITIALS", () => openIni(null), GOLD, 16);
+  btn(400, 464, 160, 34, "BACK", () => go("HOME"), ORANGE, 20);
+}
+function drawIni() {
+  const I = INI, tri = (x, y, d) => { ctx.fillStyle = "#fff"; poly([x - 15, y - 8 * d, x + 15, y - 8 * d, x, y + 9 * d]); ctx.fill(); inkLine(3); };
+  ctx.fillStyle = "rgba(14,12,48,.8)"; ctx.fillRect(0, 0, W, H);
+  panel(270, 84, 420, 372);
+  center("YOUR INITIALS", 136, 34, "#ffe14a");
+  small("SHOWN ON THE HALL OF FAME. LETTERS AND NUMBERS ONLY.", W / 2, 162, "#d6e4ff", "center", 10, 380);
+  for (let k = 0; k < 3; k++) {
+    const x = W / 2 + (k - 1) * 96, on = k === I.pos;
+    btns.push({ x: x - 36, y: 176, w: 72, h: 34, cb: () => { I.pos = k; cycleIni(1); } }); tri(x, 192, -1);
+    btns.push({ x: x - 36, y: 214, w: 72, h: 84, cb: () => { I.pos = k; sfx.click(); } });
+    frr(x - 36, 214, 72, 84, 14, INK); frr(x - 32, 218, 64, 76, 11, on ? vg(218, 76, "#fff38a", "#ffa81f") : vg(218, 76, "#8fb4ff", "#3f5fd0"));
+    text(I.ch[k], x, 276, 52, "#fff");
+    btns.push({ x: x - 36, y: 302, w: 72, h: 34, cb: () => { I.pos = k; cycleIni(-1); } }); tri(x, 318, 1);
+  }
+  if (I.err) small(I.err, W / 2, 352, "#ffc0c8", "center", 11);
+  btn(300, 364, 170, 44, "CANCEL", () => { INI = null; sfx.click(); }, ORANGE, 20);
+  btn(490, 364, 170, 44, "SAVE", saveIni, GREEN, 22);
+  small("TYPE ON THE KEYBOARD OR TAP THE ARROWS. ENTER SAVES.", W / 2, 440, "#cfd6ff", "center", 10, 380);
+}
+/* CHIP DRAFT: three cards; click one or press 1, 2, 3. */
+function drawDraft() {
+  const D = G.draft, e = clamp(D.t / .35, 0, 1), ease = 1 - Math.pow(1 - e, 3), cw = 232, chh = 286;
+  ctx.fillStyle = "rgba(14,12,48," + (.74 * ease).toFixed(2) + ")"; ctx.fillRect(0, 0, W, H);
+  ribbon(D.src === "boss" ? "BOSS LOOT: PICK A CHIP" : "UPGRADE! PICK A CHIP", 50, D.src === "boss" ? "gold" : "blue", ease, 24);
+  D.cards.forEach((c, i) => {
+    const x = W / 2 - cw * 1.5 - 24 + i * (cw + 24), hot = inBox(mouse, { x, y: 120, w: cw, h: chh + 20 });
+    if (hot && D.t > .2) D.sel = i;
+    const sel = i === D.sel, y = 128 + (1 - ease) * (90 + i * 40) - (sel ? 10 : 0), rar = RAR[c.r], lv = c.max < 90 ? chip(c.id) : -1;
+    btns.push({ x, y: 120, w: cw, h: chh + 20, cb: () => { D.sel = i; pickChip(i); } });
+    ctx.globalAlpha = ease;
+    frr(x + 4, y + 14, cw, chh, 20, "rgba(0,0,0,.32)");
+    frr(x - 4.5, y - 4.5, cw + 9, chh + 9, 22, sel ? "#fff" : INK);
+    frr(x, y, cw, chh, 18, vg(y, chh, "#30348f", "#17154f"));
+    ctx.save(); rr(x, y, cw, chh, 18); ctx.clip(); ctx.fillStyle = vg(y, 48, rar.c[0], rar.c[1]); ctx.fillRect(x, y, cw, 48); ctx.restore();
+    ctx.fillStyle = INK; ctx.fillRect(x, y + 48, cw, 3);
+    text(rar.n, x + cw / 2, y + 32, 18, "#fff", "center", ease, cw - 30);
+    if (sel) { ctx.globalAlpha = ease * (.35 + .25 * Math.sin(G.t * 6)); fillC(x + cw / 2, y + 104, 52, c.c); ctx.globalAlpha = ease; }
+    orb(x + cw / 2, y + 104, 36, "#ffffff", c.c); chipIcon(c, x + cw / 2, y + 105, 1.55);
+    text(c.name, x + cw / 2, y + 172, 21, "#fff", "center", ease, cw - 24);
+    if (lv >= 0) for (let j = 0; j < c.max; j++) {          // level pips: gold = owned, flashing = the one you'd add
+      const px = x + cw / 2 + (j - (c.max - 1) / 2) * 24;
+      frr(px - 9, y + 184, 18, 11, 5, INK); frr(px - 7.5, y + 185.5, 15, 8, 3.5, j < lv ? "#ffe14a" : j === lv ? (Math.sin(G.t * 8) > 0 ? "#ffffff" : "#a6f55f") : "#3a3a80");
+    }
+    wrap(c.d(lv >= 0 ? lv + 1 : 1), x + cw / 2, y + 216, cw - 34, 17, "#dfe8ff", 11);
+    small(lv > 0 ? "UPGRADE  " + lv + " > " + (lv + 1) : lv === 0 ? "NEW CHIP" : "BONUS", x + cw / 2, y + chh - 26, "#a6f55f", "center", 10, cw - 30);
+    small("PRESS " + (i + 1), x + cw / 2, y + chh - 10, sel ? "#ffe98a" : "#8f9ae0", "center", 10);
+    ctx.globalAlpha = 1;
+  });
+  if (D.t > .9) small("CLICK A CARD OR PRESS 1, 2 OR 3   (ARROWS + ENTER WORK TOO)", W / 2, 470, "#cfd6ff", "center", 11, 640);
+}
+/* HOME: logo, coin bank, PLAY and SHOP. */
+function drawHome() {
+  ctx.save(); ctx.translate(W / 2, 140); ctx.rotate(G.t * .12); ctx.fillStyle = "rgba(255,255,255,.14)";   // slow sunburst behind the logo
+  for (let i = 0; i < 12; i++) { ctx.rotate(TAU / 12); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-58, -620); ctx.lineTo(58, -620); ctx.fill(); }
+  ctx.restore();
+  ctx.save(); ctx.translate(W / 2, 128 + Math.sin(G.t * 2) * 4); ctx.rotate(-.03); ctx.textAlign = "center"; ctx.lineJoin = "round";
+  const word = (t, y, size, lw, fill, max) => {             // logo lettering: ink, white rim, gradient fill, gloss on the top half
+    ctx.font = size + "px " + F_T;
+    ctx.strokeStyle = INK; ctx.lineWidth = lw; ctx.strokeText(t, 0, y + size * .11, max); ctx.strokeText(t, 0, y, max);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = lw * .36; ctx.strokeText(t, 0, y, max);
+    ctx.fillStyle = fill; ctx.fillText(t, 0, y, max);
+    ctx.save(); ctx.beginPath(); ctx.rect(-460, y - size * .92, 920, size * .52); ctx.clip(); ctx.fillStyle = "rgba(255,255,255,.36)"; ctx.fillText(t, 0, y, max); ctx.restore();
+  };
+  word("NEON", -34, 70, 16, vg(-86, 56, "#ffe8ff", "#ff9ae8", "#c64dff"), 600);
+  word("FLOCK", 58, 110, 22, vg(-22, 84, "#fffbb0", "#ffd23e", "#ff8a1f"), 800);
+  ctx.restore();
+  ribbon("BIRD VS. THE MACHINES", 196, "red", 1, 19);
+  const p = Math.sin(G.t * 4) * 3;
+  btn(350 - p, 240 - p * .3, 260 + p * 2, 64 + p * .6, "PLAY", () => go("CATAPULT"), GREEN, 40);
+  btn(246, 326, 146, 46, "SHOP", () => go("SHOP"), ORANGE, 24);
+  btn(402, 326, 146, 46, "DAILY", () => { resetRun(true); go("CATAPULT"); }, BLUE, 24);
+  btn(558, 326, 146, 46, "GOALS", () => go("GOALS"), RED, 24);
+  btn(246, 388, 146, 40, "2 PLAYERS", () => { resetRun(false, true); go("CATAPULT"); }, PURPLE, 18);
+  btn(402, 388, 146, 40, "HALL OF FAME", () => { go("HOF"); hofSync(); }, GOLD, 16);
+  btn(558, 388, 146, 40, "CONTROLS", () => { helpOn = true; sfx.click(); }, TEAL, 18);
+  if (save.gift !== today()) btn(20, 74, 196, 42, "DAILY GIFT +40", claimGift, GREEN, 17);
+  pill(16, 14, 204, 42); small("BEST", 36, 40, "#d6e4ff", "left", 11); text(String(save.best), 82, 43.5, 23, "#fff", "left", 1, 124);
+  pill(740, 14, 204, 42); coin(766, 35, 13, Math.cos(G.t * 3)); text(String(save.coins), 788, 43.5, 23, "#ffe14a", "left", 1, 142);
+  badge(814, 298, .2 + Math.sin(G.t * 2.5) * .05, RED, "100", "LEVELS!");
+  badge(140, 254, -.2 - Math.sin(G.t * 2.5 + 1) * .05, BLUE, String(WEAPONS.length), "WEAPONS!");
+  const tick = homeTicker(), ti = Math.floor(G.t / 3) % tick.length;   // arcade-style rotating prompt
+  cap(W / 2 - 170, 446, 340, 26); if (G.t % 3 < 2.7) small(tick[ti], W / 2, 463.5, "#fff", "center", 11, 316);
+  ibtn(904, 490, 42, 36, toggleSound, speakerIcon);
+}
+const PURPLE = ["#dcb8ff", "#7b3fe0"], GOLD = ["#fff08a", "#e8960f"], TEAL = ["#a8f5ea", "#159a8a"];
+function homeTicker() {
+  const rk = hofRank();
+  return ["PRESS SPACE OR CLICK PLAY", "NEW HERE? TAP CONTROLS TO SEE EVERY KEY", dailyBest() ? "TODAY'S DAILY BEST: " + dailyBest() : "A NEW DAILY MAP EVERY DAY",
+          rk ? "HALL OF FAME: " + rk : HOF.db ? "SET YOUR INITIALS IN THE HALL OF FAME" : "2 PLAYERS ON ONE KEYBOARD: W + UP ARROW",
+          "TODAY'S MISSIONS: " + msDone() + " OF 3 DONE (SEE GOALS)"];
+}
+/* SHOP: jetpack, starting weapon and firing speed, plus a row of bird skins. */
+function drawShop() {
+  ctx.fillStyle = "rgba(26,24,70,.6)"; ctx.fillRect(0, 0, W, H);
+  panel(100, 30, 760, 482);
+  text("UPGRADE SHOP", 128, 82, 36, "#ffe14a", "left", 1, 320);
+  frr(463, 53, 164, 36, 18, INK); frr(466, 56, 158, 30, 15, vg(56, 30, RED[0], RED[1])); text("HARDNESS +" + hard(), 545, 77, 15, "#fff", "center", 1, 140);
+  frr(645, 53, 190, 36, 18, INK); frr(648, 56, 184, 30, 15, "#232a7e"); coin(668, 71, 11); text(String(save.coins), 688, 79, 21, "#ffe14a", "left", 1, 134);
+  UPS.forEach((u, i) => {
+    const y = 98 + i * 62, l = save[u.k];
+    frr(124, y, 712, 58, 14, "rgba(255,255,255,.14)");
+    orb(156, y + 29, 17, u.pal[0], u.pal[1]); icon(u.icon, 156, y + 29.5, .8);
+    text(u.name, 186, y + 28, 20, "#fff", "left", 1, 220); small(u.desc(l), 186, y + 46, "#d6e4ff", "left", 11, 232);
+    if (u.k !== "wpn") for (let j = 0; j < u.max; j++) {    // big pips
+      frr(428 + j * 42, y + 18, 34, 22, 8, INK);
+      if (j < l) { frr(430.5 + j * 42, y + 20.5, 29, 17, 6, vg(y + 20, 17, "#fff38a", "#ffa81f")); frr(433 + j * 42, y + 22, 24, 5, 2.5, "rgba(255,255,255,.55)"); }
+      else frr(430.5 + j * 42, y + 20.5, 29, 17, 6, "#2c2a6e");
+    } else {                                                // the weapon ladder: one segment per gun; tap an owned one to start the run with it
+      small("START: " + WEAPONS[save.start].name + (l ? "  (TAP A BAR)" : ""), 533, y + 17, "#ffe98a", "center", 10, 206);
+      for (let j = 0; j <= u.max; j++) {
+        const sel = j === save.start;
+        if (j <= l) btns.push({ x: 427 + j * 14, y: y + 8, w: 14, h: 42, cb: () => pickStart(j) });
+        frr(428 + j * 14, y + (sel ? 21 : 24), 12.5, sel ? 22 : 16, 4, sel ? "#fff" : INK);
+        frr(429.5 + j * 14, y + (sel ? 22.5 : 25.5), 9.5, sel ? 19 : 13, 2.5, sel ? vg(y + 22, 19, "#b6f8a8", "#2fae3c") : j <= l ? vg(y + 25, 13, "#fff38a", "#ffa81f") : "#2c2a6e");
+      }
+    }
+    if (l >= u.max) text("MAXED!", 741, y + 37, 21, "#ffe14a");
+    else btn(662, y + 7, 158, 38, "BUY  " + u.cost(l), () => buyUp(u), GREEN, 19, save.coins >= u.cost(l));
+  });
+  text("BIRD SKINS", 128, 364, 18, "#fff", "left");
+  ["PLAYER 1", "PLAYER 2"].forEach((t, k) => {
+    const x = 262 + k * 104, on = shopP === k + 1;
+    btns.push({ x, y: 344, w: 96, h: 22, cb: () => { shopP = k + 1; sfx.click(); } });
+    frr(x - 2, 343, 100, 24, 9, INK); frr(x, 345, 96, 20, 7, on ? vg(345, 20, "#fff38a", "#f0a81f") : vg(345, 20, "#7fa6ff", "#2b3fb6"));
+    text(t, x + 48, 360, 12, "#fff", "center", 1, 88);
+  });
+  SKINS.forEach((s, i) => {
+    const cx = 169 + i * 88, x = cx - 41, y = 372, own = save.skins.includes(i), on = (shopP === 2 ? skin2() : save.skin) === i, can = own || (!s.ach && save.coins >= s.cost);
+    const hot = can && inBox(mouse, { x, y, w: 82, h: 82 });
+    btns.push({ x, y, w: 82, h: 82, cb: () => pickSkin(i, shopP === 2) });
+    frr(x - 3, y - 3, 88, 88, 15, INK);
+    frr(x, y, 82, 82, 12, on ? vg(y, 82, "#fff38a", "#ffa81f") : vg(y, 82, hot ? "#b0ccff" : "#8fb4ff", "#3f5fd0"));
+    frr(x + 5, y + 4, 72, 26, 8, "rgba(255,255,255,.28)");
+    ctx.globalAlpha = own ? 1 : .55; birdBody(cx, y + 32, s); ctx.globalAlpha = 1;
+    text(s.name, cx, y + 64, 12, "#fff", "center", 1, 76);
+    small(on ? "EQUIPPED" : own ? "TAP TO USE" : s.ach ? "GOAL REWARD" : s.cost + " COINS", cx, y + 77, on ? INK : own ? "#c8ffc0" : s.ach ? "#ffc0e8" : can ? "#fff3a0" : "#ffc0c8", "center", 8, 76);
+  });
+  btn(400, 464, 160, 34, "BACK", () => go("HOME"), ORANGE, 20);
+}
+/* GOALS: the achievement list, with rewards. */
+let goalTab = 0;
+function drawGoals() {
+  ctx.fillStyle = "rgba(26,24,70,.6)"; ctx.fillRect(0, 0, W, H);
+  panel(100, 30, 760, 482);
+  text("GOALS", 128, 80, 34, "#ffe14a", "left", 1, 200);
+  ["TODAY'S MISSIONS " + msDone() + "/3", "ALL GOALS " + save.ach.length + "/" + ACH.length].forEach((t, i) => {
+    const x = 448 + i * 196, on = goalTab === i;
+    btns.push({ x, y: 50, w: 188, h: 34, cb: () => { goalTab = i; sfx.click(); } });
+    frr(x - 2.5, 48.5, 193, 39, 12, INK); frr(x, 51, 188, 34, 10, on ? vg(51, 34, "#fff38a", "#f0a81f") : vg(51, 34, "#7fa6ff", "#2b3fb6"));
+    text(t, x + 94, 73, 13, "#fff", "center", 1, 172);
+  });
+  if (goalTab === 0) {
+    const fresh = save.ms.d !== today();
+    missions().forEach((m, i) => {
+      const y = 104 + i * 104, p = fresh ? 0 : save.ms.p[i], done = !fresh && save.ms.done[i];
+      frr(124, y, 712, 92, 16, done ? "rgba(255,225,74,.3)" : "rgba(255,255,255,.12)");
+      if (done) { orb(172, y + 46, 26, "#fff7b0", "#f0a81f"); icon("star", 172, y + 47, 1.2); } else { orb(172, y + 46, 26, "#b0e0ff", "#1f6fe0"); text(String(i + 1), 172, y + 56, 28, "#fff"); }
+      text(m.text, 216, y + 40, 22, done ? "#ffe98a" : "#fff", "left", 1, 440);
+      bar(216, y + 56, 420, 16, m.v ? p / m.v : 0, done ? "#fff38a" : "#a6f55f", done ? "#f0a81f" : "#2fae3c");
+      small(done ? "DONE!" : p + " / " + m.v, 646, y + 68, done ? "#ffe98a" : "#fff", "left", 11, 70);
+      coin(752, y + 44, 14); text("+" + m.pay, 820, y + 53, 24, done ? "#a6f55f" : "#ffe14a", "right", 1, 60);
+    });
+    small("THREE NEW MISSIONS EVERY DAY. THE SAME ONES FOR EVERYBODY.", W / 2, 440, "#d6e4ff", "center", 10, 680);
+  } else ACH.forEach((a, i) => {
+    const x = 124 + (i % 2) * 360, y = 100 + Math.floor(i / 2) * 59, done = save.ach.includes(a.id), sk = SKINS.findIndex(s => s.ach === a.id);
+    frr(x, y, 352, 53, 12, done ? "rgba(255,225,74,.3)" : "rgba(255,255,255,.12)");
+    if (done) { orb(x + 26, y + 26.5, 15, "#fff7b0", "#f0a81f"); icon("star", x + 26, y + 27, .7); }
+    else { orb(x + 26, y + 26.5, 15, "#9aa3c8", "#4a5288"); icon("lock", x + 26, y + 27.5, .7); }
+    text(a.name, x + 52, y + 25, 16, done ? "#ffe98a" : "#fff", "left", 1, 210);
+    small(a.desc, x + 52, y + 42, "#d6e4ff", "left", 9, 222);
+    coin(x + 280, y + 22, 9); text("+" + a.r, x + 342, y + 29, 16, done ? "#a6f55f" : "#ffe14a", "right", 1, 40);
+    if (sk >= 0) small("+ " + SKINS[sk].name, x + 342, y + 45, "#ffc0e8", "right", 8);
+  });
+  btn(400, 464, 160, 34, "BACK", () => go("HOME"), ORANGE, 20);
+}
+/* Goal toasts: one at a time, at the top (or above the ground strip mid-run). */
+function drawToasts() {
+  const T = toasts[0]; if (!T) return;
+  const y = flying() && !G.draft ? 392 : 6, a = clamp(Math.min(T.life * 2, (3.4 - T.life) * 4), 0, 1), x = W / 2 - 200;
+  ctx.globalAlpha = a; frr(x - 3, y - 3, 406, 56, 16, INK); frr(x, y, 400, 50, 13, vg(y, 50, "#fff38a", "#f0a81f"));
+  orb(x + 28, y + 25, 16, "#fff7b0", "#e0891f"); icon(T.gift ? "plus" : "star", x + 28, y + 25.5, .72); ctx.globalAlpha = 1;
+  if (T.gift) { text("DAILY GIFT: +40 COINS", x + 54, y + 33, 19, "#fff", "left", a, 330); return; }
+  if (T.note) { text(T.note, x + 54, y + 31, 14, "#fff", "left", a, 334); return; }
+  if (T.ms) {
+    text("MISSION DONE!", x + 54, y + 24, 18, "#fff", "left", a, 330);
+    ctx.globalAlpha = a; small(T.ms.text + "   +" + T.ms.pay + " COINS", x + 54, y + 42, INK, "left", 10, 334); ctx.globalAlpha = 1; return;
+  }
+  text("GOAL: " + T.a.name, x + 54, y + 24, 18, "#fff", "left", a, 330);
+  ctx.globalAlpha = a; small("+" + T.a.r + " COINS" + (T.sk >= 0 ? "   " + SKINS[T.sk].name + " SKIN UNLOCKED" : ""), x + 54, y + 42, INK, "left", 10, 330); ctx.globalAlpha = 1;
+}
+/* PAUSE / SETTINGS: resume (3-2-1), sound on/off, home. */
+function drawPause() {
+  if (G.paused === 2) {
+    const n = Math.max(1, Math.ceil(G.count)), f = G.count - Math.floor(G.count);
+    ctx.fillStyle = "rgba(26,24,70,.3)"; ctx.fillRect(0, 0, W, H);
+    text(String(n), W / 2, H / 2 + 46 + 22 * f, Math.round(120 + 64 * f), "#ffe14a");
+    center("Get ready!", H / 2 + 112, 26, "#fff");
+    return;
+  }
+  ctx.fillStyle = "rgba(26,24,70,.62)"; ctx.fillRect(0, 0, W, H);
+  panel(310, 66, 340, 418);
+  center("PAUSED", 124, 44, "#ffe14a");
+  btn(350, 144, 260, 46, "RESUME", resume, GREEN, 26);
+  btn(350, 202, 260, 46, save.mute ? "SOUND: OFF" : "SOUND: ON", toggleSound, BLUE, 22);
+  btn(350, 260, 260, 46, save.low ? "EFFECTS: CALM" : "EFFECTS: FULL", toggleFx, BLUE, 21);
+  btn(350, 318, 260, 46, "CONTROLS", () => { helpOn = true; sfx.click(); }, TEAL, 24);
+  btn(350, 376, 260, 46, "HOME", goHome, ORANGE, 26);
+  small("YOUR COINS ARE SAVED", W / 2, 458, "#d6e4ff", "center");
+}
+function render() {
+  btns = [];
+  ctx.setTransform(SC, 0, 0, SC, 0, 0); ctx.globalAlpha = 1; ctx.lineCap = "butt";
+  drawBG();
+  const sk = G.paused || G.draft ? 0 : G.shake;             // the world scrolls on sub-pixels so it glides; the pixel-art backdrop snaps on its own
+  ctx.save(); ctx.translate(-G.cam + (Math.random() - .5) * sk, (Math.random() - .5) * sk);
+  drawWorld(); ctx.restore();
+  if (G.nukeFx && G.nukeFx.t < .5) { ctx.fillStyle = "rgba(255,250,230," + ((1 - G.nukeFx.t * 2) * (save.low ? .25 : 1)).toFixed(2) + ")"; ctx.fillRect(0, 0, W, H); }   // nuke flash (CALM keeps it soft)
+  if (state === "HOME") drawHome();
+  else if (state === "SHOP") drawShop();
+  else if (state === "GOALS") drawGoals();
+  else if (state === "HOF") drawHof();
+  else { hud(); overlays(); if (G.draft) drawDraft(); }
+  if (G.paused) { if (G.paused === 1) btns = []; drawPause(); }
+  drawToasts();
+  if (helpOn) { btns = []; drawHelp(); }                   // the controls card
+  if (INI) { btns = []; drawIni(); }                       // the initials editor sits on top of everything
+  if (fadeT > 0) { ctx.fillStyle = "rgba(26,24,70," + (fadeT / .25 * .9).toFixed(2) + ")"; ctx.fillRect(0, 0, W, H); }
+  cv.style.cursor = btns.some(b => inBox(mouse, b)) ? "pointer" : "default";
+}
+
+/* ---------- GAME LOOP: the next frame is booked first, so one bad frame can never stop the game ---------- */
+resetRun();
+let last = performance.now(), dtS = 1 / 60, crashed = false;
+let achT = 1, autoT = 0, autoN = 0;
+function loop(n) {
+  requestAnimationFrame(loop);
+  const raw = Math.max(0, (n - last) / 1000); last = n;
+  dtS += (Math.min(.05, raw) - dtS) * .3;               // smooth out frame-timer jitter so motion never stutters
+  const dt = Math.min(.033, dtS);
+  try {
+    if (flying() && !G.paused && !G.draft && !save.low && !save.fxSet && autoT < 4) {   // a slow machine switches to CALM effects once, and says so
+      autoT += raw; autoN++;
+      if (autoT >= 4 && autoT / autoN > 1 / 36) { save.low = true; lowRes = true; fit(); store(); toasts.push({ note: "CALM EFFECTS ON FOR A SMOOTHER GAME (PAUSE MENU)", life: 3.6 }); }
+    }
+    fadeT = Math.max(0, fadeT - dt); update(dt);
+    if (toasts.length && (toasts[0].life -= dt) <= 0) toasts.shift();
+    if ((achT -= dt) <= 0) { achT = .5; checkAch(); }      // goals are checked twice a second
+    music(); render();
+  } catch (err) { if (!crashed) { crashed = true; console.warn("Neon Flock skipped a frame:", err); } }
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
