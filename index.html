@@ -441,7 +441,7 @@ const levelAt = x => Math.min(MAX_LVL, G.level + Math.max(0, Math.floor((G.prog 
 /* HARDNESS: every weapon or firing-speed upgrade bought in the shop makes the machines one level tougher. */
 const hard = () => G && G.daily ? 4 : save.wpn + save.rate;   // the daily map is the same for everyone
 /* Cruise speed climbs +2 every level. */
-const cruise = () => 290 + 2 * (Math.min(G.level, MAX_LVL) - 1);
+const cruise = () => 305 + 2.6 * (Math.min(G.level, MAX_LVL) - 1);   // a little faster from the start, and it climbs quicker
 
 /* ---------- BOSS ROSTER: 5 designs, each with its own fighting style; 4 paint jobs make 20 distinct bosses ----------
    seq[0] is the attack loop at full health, seq[1] once the boss drops below two thirds. */
@@ -464,7 +464,7 @@ function resetRun(daily, coop) {
         paused: 0, count: 0, runCoins: 0, chasers: 0, kills: 0, bossK: 0, best0: save.best,
         daily: !!daily, coop: !!coop, dBest0: dailyBest(), nukes: daily ? 1 : save.nuke, nukeFx: null, nukeBest: 0, stop: 0, combo: 0, comboT: 0, comboMax: 1,
         bestShown: false, bestDist0: save.bestDist, copyT: 0, copyOk: null,
-        chips: {}, chipN: 0, xp: 0, xpNeed: 6, draft: null, draftQ: [], wing: [], chain: [], windUsed: false, nukeCharge: 0,
+        chips: {}, chipN: 0, xp: 0, xpNeed: 7, draft: null, draftQ: [], wing: [], chain: [], windUsed: false, nukeCharge: 0,
         slow: 0, intro: 0, zoneT: 0, beat: 0, fpsT: 0, fpsN: 0, rank: null };
   for (const b of [bird, bird2]) Object.assign(b, { x: ANCHOR.x, y: ANCHOR.y, vx: 0, vy: 0, shield: 100, ring: 0, inv: 0, ko: false, koT: 0, fireT: 0, aim: 0, aimS: 0, muzzle: 0, shotN: 0, smokeT: 0 });
   bird2.x = ANCHOR.x - 62; bird2.y = GROUND - 16;            // player 2 waits on the grass beside the catapult
@@ -484,7 +484,7 @@ function pause() {
   G.paused = 1; input.k1 = input.k2 = false; ptr.clear(); store(); sfx.click();
 }
 function resume() { if (state === "CATAPULT") { G.paused = 0; sfx.click(); } else { G.paused = 2; G.count = 3; sfx.beep(0); } }   // 3-2-1 before the action restarts
-function goHome() { store(); sfx.click(); resetRun(); }
+function goHome() { if (flying() && G.score > 0) bank(); store(); sfx.click(); resetRun(); }   // quitting a run still counts it
 /* One more try: straight back into the air, same mode, no menus. */
 function retry() { const d = G.daily, c = G.coop; resetRun(d, c); state = "CATAPULT"; fadeT = .25; takeOff(400, -340); }
 const code = () => "NF-" + (G.daily ? "D" : "") + (G.score * 7 + 1729).toString(36).toUpperCase() + "-L" + G.level;
@@ -595,7 +595,7 @@ function gen() {
     // Obstacles between lairs: the kinds come from the level's recipe, the count grows slowly
     if (!G.first) {
       const lo = x + 420, hi = x + seg - 80, kinds = recipe(L);
-      const cnt = Math.min(1 + Math.floor(lv / 8), 4, Math.max(1, Math.floor((hi - lo) / 170)));
+      const cnt = Math.min(1 + Math.floor(lv / 6), 5, Math.max(1, Math.floor((hi - lo) / 170)));
       for (let i = 0; i < cnt; i++) obstacle(kinds[Math.floor(WR(0, kinds.length))], lo + (hi - lo) * (i + .5) / cnt + WR(-25, 25), lv);
     }
     G.first = false;
@@ -627,7 +627,7 @@ function obstacle(k, x, lv) {
 /* A lair = stacked blocks around 1-4 robots. Robot columns are roofed so they must be dug out. Tougher every level. */
 function lair(x, lv) {
   const rn = Math.min(lv >= 30 ? 4 : 3, 1 + Math.floor(WR(0, 1 + lv * .15))), nc = rn + 2;
-  const metalP = Math.min(.5, .12 + lv * .01), hp = 30 + 5 * lv;
+  const metalP = Math.min(.5, .12 + lv * .01), hp = 34 + 6 * lv;
   for (let c = 0; c < nc; c++) {
     const rc = c >= 1 && c <= rn, h = Math.floor(WR(2, Math.min(7.99, 5 + lv * .1)));
     for (let r = rc ? 1 : 0; r < h; r++) {
@@ -649,7 +649,7 @@ function levelUp() {
 function startBoss() {
   const n = G.level / BOSS_EVERY, kind = (n - 1) % BOSSES.length, tier = Math.floor((n - 1) / BOSSES.length), K = BOSSES[kind];
   const count = Math.min(4, 1 + Math.floor(G.level / 10));   // one more boss of the same kind every ten levels (four fit on screen)
-  const hp = Math.round(2200 * (1 + .35 * (n - 1) + .07 * hard()) * K.hp * (G.coop ? 1.5 : 1) / Math.sqrt(count)), list = [];
+  const hp = Math.round(2500 * (1 + .35 * (n - 1) + .07 * hard()) * K.hp * (G.coop ? 1.5 : 1) / Math.sqrt(count)), list = [];
   for (let i = 0; i < count; i++) list.push({ n, kind, K, i, pal: PALS[(tier + i) % PALS.length], x: G.cam + 1150 + i * 120, y: 250, ox: 1150 + i * 120, oxT: [790, 660, 860, 730][i], hp, max: hp,
              t: i * 1.7, atk: 1.5 + i * .6, k: i, beam: null, charge: null, spiral: null, open: 0, sh: 0, dying: 0, hit: 0 });
   /* G.boss is the whole fight: the group of bosses, their shared health total and attack cooldown (5% shorter every ten levels). */
@@ -673,7 +673,7 @@ function hurtBoss(B, d, force) {
   }
   return true;
 }
-const bossDmg = () => 8 + Math.min(8, (G.level - 1 + hard()) * .2);
+const bossDmg = () => 9 + Math.min(9, (G.level - 1 + hard()) * .22);
 const bossOrb = (B, an, sp) => G.bolts.push({ x: B.x - B.K.hw, y: B.y, vx: Math.cos(an) * sp + bird.vx, vy: Math.sin(an) * sp, life: 3.5, dmg: bossDmg(), orb: true });
 function bossAttack(B, a, ph) {
   const lv = G.level - 1 + hard(), F = G.boss, tb = anyBird();     // each attack picks a bird to aim at
@@ -865,7 +865,7 @@ function offer(src) {                                  // three different chips;
 function queueDraft(src) { G.draftQ.push(src); }
 function gainXp(n) {
   G.xp += n;
-  while (G.xp >= G.xpNeed) { G.xp -= G.xpNeed; G.xpNeed = Math.min(40, G.xpNeed + 4); queueDraft("xp"); }
+  while (G.xp >= G.xpNeed) { G.xp -= G.xpNeed; G.xpNeed = Math.min(48, G.xpNeed + 5); queueDraft("xp"); }
 }
 function openDraft(src) {
   G.draft = { src, cards: offer(src), sel: 1, t: 0 }; input.k1 = input.k2 = false; ptr.clear();
@@ -1014,6 +1014,11 @@ function revive(b) { b.ko = false; b.koT = 0; b.shield = 45; b.ring = 2; b.inv =
 /* GAME OVER: save best + coins, log the run, show the results card (which waits for RETRY or HOME). */
 function die() {
   state = "RESPAWN"; G.timer = 3.6; G.shake = 24 * fxK(); sfx.over(); input.k1 = input.k2 = false; ptr.clear();
+  bank();
+}
+/* Bank a run once: best score, top level, daily best, this device's top runs and the Hall of Fame (which keeps only each player's best). */
+function bank() {
+  if (G.banked) return; G.banked = true;
   save.best = Math.max(save.best, G.score); save.top = Math.max(save.top, G.level); save.bestDist = Math.max(save.bestDist, G.dist);
   if (G.daily) { if (save.dDay !== today()) { save.dDay = today(); save.dBest = 0; } G.dBest0 = save.dBest; save.dBest = Math.max(save.dBest, G.score); save.dRuns++; mission("daily", 1); }
   logRun(); checkAch(); store();
@@ -1030,7 +1035,7 @@ function collect(o, p) {
   if (o.type === "green") {
     const down = team().find(b => b.ko);
     if (down) { revive(down); popup(o.x, o.y, "P" + down.n + " IS BACK!", "#9cf58a"); }
-    else { p.shield = Math.min(100, p.shield + 25); p.ring = 1.8; popup(o.x, o.y, "+SHIELD", "#9cf58a"); sfx.power(); }
+    else { p.shield = Math.min(100, p.shield + 20); p.ring = 1.8; popup(o.x, o.y, "+SHIELD", "#9cf58a"); sfx.power(); }
   }
   if (o.type === "orange") { G.dmgLvl = Math.min(6, G.dmgLvl + 1); popup(o.x, o.y, "+POWER", "#ffc46b"); sfx.power(); }
   if (o.type === "yellow") { G.turboMax = (6 + .6 * save.jet) * (1 + .5 * chip("turbo")); G.turbo = G.turboMax; popup(o.x, o.y, "TURBO!", "#ffe14a"); G.shake = Math.max(G.shake, 6 * fxK()); sfx.turbo(); }
@@ -1216,9 +1221,9 @@ function flight(dt) {
     if (bird.x - r.x > 1000) { r.dead = true; popup(bird.x - 150, bird.y - 40, "OUTRAN!", "#ffe14a"); continue; }   // turbo escape
     r.fire -= dt;
     if (r.fire <= 0 && bird.x - r.x < 700) {
-      r.fire = R(1.1, 1.9) / (1 + Math.min(1.2, .03 * r.lv)); r.n++;                              // tougher bots shoot faster
+      r.fire = R(1.1, 1.9) / (1 + Math.min(1.5, .04 * r.lv)); r.n++;                              // tougher bots shoot faster
       if (r.n % 3 === 0) G.drones.push({ x: r.x, y: r.y, vx: 0, vy: 0, hp: 10 + r.lv, life: 5 });  // homing drone
-      else { const a = Math.atan2(tb.y - r.y, tb.x - r.x); G.bolts.push({ x: r.x, y: r.y, vx: Math.cos(a) * 560 + cruise() - 290, vy: Math.sin(a) * 560, life: 2.5, dmg: 8 + Math.min(6, r.lv * .2) }); }
+      else { const a = Math.atan2(tb.y - r.y, tb.x - r.x); G.bolts.push({ x: r.x, y: r.y, vx: Math.cos(a) * 560 + cruise() - 290, vy: Math.sin(a) * 560, life: 2.5, dmg: 9 + Math.min(8, r.lv * .25) }); }
     }
   }
   G.robots = G.robots.filter(r => !r.dead);
@@ -1240,7 +1245,7 @@ function flight(dt) {
     const tb = near(o.x, o.y), a = Math.atan2(tb.y - o.y, tb.x - o.x), ds = 90 + cruise();   // drones keep pace as the birds speed up
     o.vx += (Math.cos(a) * ds - o.vx) * dt * 2.5; o.vy += (Math.sin(a) * ds - o.vy) * dt * 2.5;
     o.x += o.vx * dt; o.y += o.vy * dt; o.life -= dt;
-    if (o.hp > 0 && !tb.ko && Math.hypot(o.x - tb.x, o.y - tb.y) < 20 && hurt(tb, 15)) { o.hp = 0; o.rammed = true; burst(o.x, o.y, 14, "#ff7a2a", 220, .5, 4); }
+    if (o.hp > 0 && !tb.ko && Math.hypot(o.x - tb.x, o.y - tb.y) < 20 && hurt(tb, 16)) { o.hp = 0; o.rammed = true; burst(o.x, o.y, 14, "#ff7a2a", 220, .5, 4); }
     if (o.hp <= 0 && o.life > 0) {
       o.life = 0; burst(o.x, o.y, 12, "#ff7a2a", 200, .5, 4); sfx.crack();
       if (!o.rammed) { add(40 * bump()); gainXp(.4); mission("drone", 1); }
@@ -1260,7 +1265,7 @@ function flight(dt) {
       continue;
     }
     r.rx += (bird.vx - 520 - r.sp) * dt;
-    for (const p of alive()) if (Math.hypot(r.rx - p.x, r.y - p.y) < 24) { r.dead = true; burst(r.rx, r.y, 20, "#ff7a2a", 280, .5, 4); G.shake = Math.max(G.shake, 6 * fxK()); sfx.boom(); if (G.turbo > 0) add(20); else hurt(p, 18); break; }
+    for (const p of alive()) if (Math.hypot(r.rx - p.x, r.y - p.y) < 24) { r.dead = true; burst(r.rx, r.y, 20, "#ff7a2a", 280, .5, 4); G.shake = Math.max(G.shake, 6 * fxK()); sfx.boom(); if (G.turbo > 0) add(20); else hurt(p, 20); break; }
     if (r.rx < G.cam - 60) r.dead = true;
   }
   G.rockets = G.rockets.filter(r => !r.dead);
@@ -1297,7 +1302,7 @@ function touch(p) {
     const nx = clamp(p.x, b.x, b.x + BS), ny = clamp(p.y, b.y, b.y + BS);
     if (Math.hypot(p.x - nx, p.y - ny) < 15) {
       if (G.turbo > 0) { hitBlock(b, 9999); G.shake = Math.max(G.shake, 5 * fxK()); }
-      else if (hurt(p, 12)) { hitBlock(b, 70); bird.vx *= .45; p.vy = -120; }
+      else if (hurt(p, 14)) { hitBlock(b, 70); bird.vx *= .45; p.vy = -120; }
     }
   }
   /* COINS: points now, and coins into the bank for the shop (GOLD RUSH chip makes each worth more) */
@@ -1309,18 +1314,18 @@ function touch(p) {
     const t = clamp((px * sx + py * sy) / (sx * sx + sy * sy), 0, 1);
     if (Math.hypot(px - sx * t, py - sy * t) < 18) {
       if (G.turbo > 0) { z.dead = true; burst(z.x, z.y, 20, z.col, 300, .6, 4, 0); add(30); G.shake = Math.max(G.shake, 6 * fxK()); sfx.crack(); }
-      else if (hurt(p, 15)) p.vy = -150;
+      else if (hurt(p, 17)) p.vy = -150;
     }
   }
   for (const m of G.mines) {
     if (m.dead || Math.hypot(m.x - p.x, m.y - p.y) > 26) continue;
-    if (G.turbo > 0) popMine(m, 20); else { hurt(p, 18); popMine(m, 0); }
+    if (G.turbo > 0) popMine(m, 20); else { hurt(p, 20); popMine(m, 0); }
   }
   for (const g of G.gates) {
     if (g.dead || Math.abs(g.x - p.x) > g.w) continue;
     if (Math.abs(p.y - gateY(g)) > g.gap / 2 - 12) {
       if (G.turbo > 0) { g.dead = true; burst(g.x, p.y, 24, g.pillar ? "#b9793f" : "#ff5a6e", 300, .6, g.pillar ? 6 : 4, g.pillar ? 300 : 0); add(30); G.shake = Math.max(G.shake, 6 * fxK()); sfx.crack(); }
-      else if (hurt(p, 15)) bird.vx *= .7;
+      else if (hurt(p, 17)) bird.vx *= .7;
     }
   }
   for (const b of G.bubbles) if (!b.got && Math.hypot(b.x - p.x, b.y - p.y) < 32) collect(b, p);
