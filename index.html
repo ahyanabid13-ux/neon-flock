@@ -45,6 +45,18 @@ const INK = "#1a1846", TAU = Math.PI * 2;                        // the one outl
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
 const R = (a, b) => a + Math.random() * (b - a);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+/* ---------- WORD FILTER for names and chat (banned words are stored shifted one letter so the source stays clean) ---------- */
+const unshift = w => w.replace(/[A-Z]/g, c => String.fromCharCode((c.charCodeAt(0) - 40) % 26 + 65));
+const BAD3 = "BTT BAA GVL GVD GDL GLV GVY DVN EJL EJD EDL DPL LPL TFY UJU GBH OJH OHB OHS LLL XUG QJT WBH IPF TVL KJA YYY LZT".split(" ").map(unshift);
+const BADW = "GVDL TIJU CJUDI DVOU EJDL QVTTZ XIPSF TMVU OJHHFS OJHHB GBHHPU SFUBSE QPSO SBQF OBAJ QFOJT CPPCT BTTIPMF CBTUBSE".split(" ").map(unshift);
+const rude = s => { const u = String(s).toUpperCase(), flat = u.replace(/[^A-Z]/g, ""); return BADW.some(w => flat.includes(w)) || u.split(/[^A-Z0-9]+/).some(t => BAD3.includes(t)); };
+const validName = s => { s = String(s || "").replace(/[^A-Za-z0-9 _-]/g, "").replace(/\s+/g, " ").trim().slice(0, 12); return s.length >= 2 && !rude(s) ? s : ""; };
+const contactInfo = s => /(https?:|www\.|\.(com|net|org|gg|io|me|tv|ly|co|app|xyz)\b|discord|snapchat|insta|tiktok|whats ?app|telegram|@)/i.test(s) || /\d[\d\s().-]{5,}\d/.test(s);
+const cleanChat = s => {
+  s = String(s || "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+  for (const w of BADW) s = s.replace(new RegExp(w.split("").join("[^a-z0-9]*"), "gi"), m => "*".repeat(m.length));
+  return s.split(" ").map(t => BAD3.includes(t.toUpperCase().replace(/[^A-Z0-9]/g, "")) ? "*".repeat(t.length) : t).join(" ");
+};
 let WRnd = Math.random;                                    // world-layout dice: seeded for the daily challenge
 const WR = (a, b) => a + WRnd() * (b - a);
 try { document.fonts.load("20px 'Titan One'"); document.fonts.load("10px Silkscreen"); } catch (e) {}
@@ -213,7 +225,7 @@ function fixSave() {
   for (const k of ["k", "b", "n"]) save.st[k] = Math.max(0, Math.floor(+save.st[k] || 0));
   if (!Array.isArray(save.ach)) save.ach = [];
   save.ach = save.ach.filter(a => typeof a === "string");
-  save.ini = typeof save.ini === "string" && /^[A-Z0-9]{3}$/.test(save.ini) ? save.ini : "";
+  save.ini = validName(save.ini);
   save.runs = (Array.isArray(save.runs) ? save.runs : []).filter(r => r && typeof r === "object").map(r => ({ s: Math.max(0, Math.floor(+r.s || 0)), l: Math.max(1, Math.floor(+r.l || 1)), d: String(r.d || "").slice(0, 10), m: r.m ? 1 : 0, c: r.c ? 1 : 0 })).slice(0, 10);
   if (!save.ms || typeof save.ms !== "object" || !Array.isArray(save.ms.p) || !Array.isArray(save.ms.done) || save.ms.p.length !== 3 || save.ms.done.length !== 3) save.ms = { d: "", p: [0, 0, 0], done: [0, 0, 0] };
   save.ms.p = save.ms.p.map(v => Math.max(0, +v || 0)); save.ms.done = save.ms.done.map(v => v ? 1 : 0); save.ms.d = String(save.ms.d || "");
@@ -501,7 +513,7 @@ const HOF = { db: true, uid: PLAYER, top: [], day: [], mine: null, mineReady: fa
 let INI = null;                                        // the initials editor while open
 const BAD = "BTT BAA GVL GVD GDL GLV GVY DVN EJL EJD EDL DPL LPL TFY UJU GBH OJH OHB OHS LLL XUG QJT WBH IPF TVL KJA YYY".split(" ").map(w => w.replace(/[A-Z]/g, c => String.fromCharCode((c.charCodeAt(0) - 40) % 26 + 65)));   // initials nobody can pick (stored shifted by one letter)
 const num = v => Math.max(0, Math.min(1e9, Math.floor(+v || 0)));
-const cleanIni = v => { const s = String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3); return s.length === 3 && !BAD.includes(s) ? s : "???"; };
+const cleanIni = v => validName(v) || "???";
 const hofRow = (id, v) => { v = v && typeof v === "object" ? v : {}; return { id, i: cleanIni(v.i), s: num(v.s), l: num(v.l), c: !!v.c, d: String(v.d || ""), ds: num(v.ds), dl: num(v.dl) }; };
 /* The boards are rebuilt from every "hof:" row: at start, when the Hall of Fame opens, after each posted score, and every 25 seconds. */
 let hofBusy = false;
@@ -522,6 +534,19 @@ async function hofSync() {
   await hofSync();
 })();
 setInterval(() => { if (!document.hidden) { storage.flush(); hofSync(); } }, 25000);
+/* chat on Supabase: each player's row is "chat:<player id>"; polled every 4 s while chat is open, now and then otherwise */
+setTimeout(() => {                                     // wired after the chat code below has loaded
+  chatPut = doc => storage.set("chat:" + PLAYER, JSON.stringify(doc), true).then(ok => { if (!ok) throw new Error("offline"); });
+  chatDel = id => storage.delete("chat:" + id, true);
+  chatPoll();
+}, 0);
+let chatBusy = false;
+async function chatPoll() {
+  if (chatBusy) return; chatBusy = true;
+  try { const list = await storage.list("chat:", true); chatIngest(list.map(it => { let v = {}; try { v = JSON.parse(it.value); } catch (e) {} return { id: it.key.slice(5), v }; })); }
+  finally { chatBusy = false; }
+}
+setInterval(() => { if (!document.hidden && (CHAT.open || Math.random() < .2)) chatPoll(); }, 4000);
 addEventListener("online", () => { storage.flush(); hofSync(); });
 /* GAME OVER bookkeeping: this device's top 10, then the shared board. */
 function logRun() {
@@ -556,7 +581,7 @@ function modRow(id) {                                  // editors can remove a r
 }
 /* INITIALS editor: three arcade letter slots. Type, or use the arrows; Enter saves. */
 const ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-function openIni(then) { INI = { ch: (save.ini || "AAA").split(""), pos: 0, err: "", then }; sfx.click(); }
+function openIni(then) { sfx.click(); openName(then); }   // names are typed in an HTML box (see LIVE CHAT + NAMES)
 function cycleIni(d) { const i = ABC.indexOf(INI.ch[INI.pos]); INI.ch[INI.pos] = ABC[(i + d + ABC.length) % ABC.length]; INI.err = ""; sfx.click(); }
 function saveIni() {
   const s = INI.ch.join("");
@@ -579,6 +604,121 @@ function iniKey(e) {
   else if (e.code === "Escape") { INI = null; sfx.click(); }
   return true;
 }
+
+/* ---------- LIVE CHAT + NAMES: HTML on top of the canvas. Each player keeps one chat row with their last 8 messages; older than a
+   day is hidden. Links, usernames, emails and long numbers are refused, rude words are starred out, anyone can be muted. ---------- */
+let chatPut = null, chatDel = null;
+const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const CHAT = { open: false, msgs: [], my: [], unread: 0, seen: +lsGet("neonChatSeen") || 0, last: 0, ready: false,
+               mute: (() => { try { return new Set(JSON.parse(lsGet("neonMute") || "[]")); } catch (e) { return new Set(); } })() };
+const chatCss = document.createElement("style");
+chatCss.textContent = `
+#chatBtn{position:fixed;left:max(12px,env(safe-area-inset-left,0px));bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:5;font:15px "Titan One",Impact,sans-serif;color:#fff;background:linear-gradient(#a8f5ea,#159a8a);border:3px solid #1a1846;border-radius:14px;padding:7px 14px;box-shadow:0 4px 0 #1a1846;cursor:pointer;text-shadow:0 1px 0 #1a1846}
+#chatDot{display:inline-block;width:10px;height:10px;margin-left:7px;border-radius:50%;background:#ff4a7a;border:2px solid #1a1846;vertical-align:middle}
+#chatBox{position:fixed;right:max(12px,env(safe-area-inset-right,0px));bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:6;width:min(340px,calc(100vw - 24px));height:min(440px,calc(100vh - 24px));display:flex;flex-direction:column;background:#1d2266;border:3px solid #1a1846;border-radius:18px;box-shadow:0 8px 0 rgba(0,0,0,.3);color:#fff8e0;font:12px Silkscreen,Verdana,sans-serif;overflow:hidden}
+#chatBox header{display:flex;align-items:center;gap:8px;padding:9px 12px;background:linear-gradient(#5f92ff,#2b3fb6);font:17px "Titan One",Impact,sans-serif;color:#ffe14a}
+#chatWho{flex:1;min-width:0;font:10px Silkscreen,Verdana,sans-serif;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#chatX{font:14px "Titan One",Impact,sans-serif;color:#fff;background:#1a1846;border:0;border-radius:8px;width:30px;height:28px;cursor:pointer}
+#chatList{flex:1;min-height:0;overflow-y:auto;margin:0;padding:8px 12px;list-style:none;display:flex;flex-direction:column;gap:7px}
+#chatList li{line-height:1.5;overflow-wrap:anywhere}
+#chatList .n{color:#ffe14a}#chatList .me .n{color:#a6f55f}
+#chatList .t{color:#9aa6e0;font-size:9px;margin-left:5px}
+#chatList .act{background:none;border:0;color:#9aa6e0;font:9px Silkscreen,Verdana,sans-serif;cursor:pointer;margin-left:6px;padding:0;text-decoration:underline}
+#chatForm{display:flex;gap:6px;padding:8px 8px 4px}
+#chatIn{flex:1;min-width:0;font:13px Silkscreen,Verdana,sans-serif;padding:8px;border-radius:10px;border:2px solid #1a1846;background:#f4f7ff;color:#1a1846}
+#chatForm button,#nameForm button{font:15px "Titan One",Impact,sans-serif;color:#fff;background:linear-gradient(#a6f55f,#2fae3c);border:3px solid #1a1846;border-radius:10px;padding:6px 12px;cursor:pointer;text-shadow:0 1px 0 #1a1846}
+#chatNote{margin:2px 10px 10px;font-size:9px;color:#cfd6ff;line-height:1.4}
+#nameBox{position:fixed;inset:0;z-index:7;display:flex;align-items:center;justify-content:center;background:rgba(14,12,48,.8);padding:16px}
+#nameForm{width:min(380px,100%);box-sizing:border-box;background:linear-gradient(#5f92ff,#2b3fb6);border:4px solid #1a1846;border-radius:22px;padding:20px;color:#fff;font:11px Silkscreen,Verdana,sans-serif;text-align:center;line-height:1.5}
+#nameForm h2{font:32px "Titan One",Impact,sans-serif;color:#ffe14a;margin:0 0 6px;text-shadow:0 3px 0 #1a1846}
+#nameIn{width:100%;box-sizing:border-box;font:26px "Titan One",Impact,sans-serif;text-align:center;padding:10px;border-radius:12px;border:3px solid #1a1846;margin:10px 0 2px;color:#1a1846;background:#fff}
+#nameErr{color:#ffd0d6;min-height:16px;margin:4px 0}
+#nameForm div{display:flex;gap:10px;justify-content:center}
+#nameNo{background:linear-gradient(#ffd95a,#ff8a1f)!important}
+#chatBtn[hidden],#chatBox[hidden],#nameBox[hidden],#chatDot[hidden]{display:none!important}
+#chatBtn:focus-visible,#chatBox button:focus-visible,#chatIn:focus-visible,#nameForm button:focus-visible,#nameIn:focus-visible{outline:3px solid #ffe14a;outline-offset:2px}`;
+document.head.appendChild(chatCss);
+const chatUi = document.createElement("div");
+chatUi.innerHTML = `<button id="chatBtn" type="button">CHAT<span id="chatDot" hidden></span></button>
+<section id="chatBox" hidden aria-label="Live chat"><header>LIVE CHAT<span id="chatWho"></span><button id="chatX" type="button" aria-label="Close chat">X</button></header>
+<ol id="chatList" aria-live="polite"></ol>
+<form id="chatForm"><input id="chatIn" maxlength="80" autocomplete="off" aria-label="Chat message"><button type="submit">SEND</button></form>
+<p id="chatNote">Be kind. No links, phone numbers or personal info.</p></section>
+<div id="nameBox" hidden><form id="nameForm"><h2>YOUR NAME</h2><div style="display:block">2 to 12 letters, numbers or spaces. Shown on the Hall of Fame and in chat.</div>
+<input id="nameIn" maxlength="12" autocomplete="off" aria-label="Your name"><p id="nameErr"></p><div><button type="button" id="nameNo">CANCEL</button><button type="submit">SAVE</button></div></form></div>`;
+document.body.appendChild(chatUi);
+const $id = id => document.getElementById(id);
+const chatBtn = $id("chatBtn"), chatBox = $id("chatBox"), chatList = $id("chatList"), chatIn = $id("chatIn"), chatNote = $id("chatNote"), chatDot = $id("chatDot");
+const CHAT_NOTE = "Be kind. No links, phone numbers or personal info.";
+const ago = t => { const s = (Date.now() - t) / 1000; return s < 60 ? "now" : s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h"; };
+function chatIngest(docs) {
+  const day = Date.now() - 864e5, out = [];
+  for (const d of docs) {
+    const v = d.v || {}, n = validName(v.n) || "???", arr = Array.isArray(v.msgs) ? v.msgs.slice(-8) : [];
+    if (d.id === HOF.uid) CHAT.my = arr.filter(x => x && +x.t > day).map(x => ({ m: String(x.m || "").slice(0, 80), t: +x.t }));
+    for (const x of arr) {
+      if (!x || !(+x.t > day) || +x.t > Date.now() + 6e4) continue;
+      const m = cleanChat(x.m); if (!m || contactInfo(m)) continue;
+      out.push({ id: d.id, n, m, t: +x.t });
+    }
+  }
+  out.sort((a, b) => a.t - b.t); CHAT.msgs = out.slice(-60); CHAT.ready = true;
+  CHAT.unread = CHAT.open ? 0 : CHAT.msgs.filter(x => x.t > CHAT.seen && x.id !== HOF.uid && !CHAT.mute.has(x.id)).length;
+  if (CHAT.open) chatDraw();
+}
+function chatDraw() {
+  const atEnd = chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight < 40, shown = CHAT.msgs.filter(x => !CHAT.mute.has(x.id));
+  chatList.textContent = "";
+  if (!shown.length) { const li = document.createElement("li"); li.textContent = CHAT.ready ? "No messages yet. Say hi!" : "Loading chat..."; li.style.color = "#cfd6ff"; chatList.appendChild(li); }
+  const act = (label, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "act"; b.textContent = label; b.onclick = fn; return b; };
+  for (const x of shown) {
+    const li = document.createElement("li"), n = document.createElement("span"), t = document.createElement("span");
+    if (x.id === HOF.uid) li.className = "me";
+    n.className = "n"; n.textContent = x.n + ": "; t.className = "t"; t.textContent = ago(x.t);
+    li.append(n, document.createTextNode(x.m), t);
+    if (x.id !== HOF.uid) li.appendChild(act("mute", () => { CHAT.mute.add(x.id); lsSet("neonMute", JSON.stringify([...CHAT.mute])); chatDraw(); }));
+    if (HOF.canMod && chatDel) li.appendChild(act("delete", () => { Promise.resolve().then(() => chatDel(x.id)).catch(() => {}); CHAT.msgs = CHAT.msgs.filter(y => y.id !== x.id); chatDraw(); }));
+    chatList.appendChild(li);
+  }
+  if (atEnd) chatList.scrollTop = chatList.scrollHeight;
+  $id("chatWho").textContent = save.ini ? "as " + save.ini : "";
+  chatIn.disabled = !chatPut || HOF.readOnly;
+  chatIn.placeholder = !chatPut ? "Chat isn't available here" : HOF.readOnly ? "View only: you can read but not send" : save.ini ? "Say something nice" : "Pick a name to start chatting";
+}
+function chatSend(text) {
+  const m = cleanChat(text); if (!m || !chatPut || HOF.readOnly) return;
+  if (!save.ini) { openName(() => chatSend(text)); return; }
+  if (contactInfo(m)) { chatNote.textContent = "Not sent: no links, usernames, emails or phone numbers."; return; }
+  if (Date.now() - CHAT.last < 3000) { chatNote.textContent = "Slow down: one message every 3 seconds."; return; }
+  const t = Date.now(); CHAT.last = t; CHAT.my = CHAT.my.concat([{ m, t }]).slice(-8);
+  chatIn.value = ""; chatNote.textContent = CHAT_NOTE;
+  CHAT.msgs = CHAT.msgs.concat([{ id: HOF.uid, n: save.ini, m, t }]).slice(-60); chatDraw(); chatList.scrollTop = chatList.scrollHeight;
+  Promise.resolve().then(() => chatPut({ n: save.ini, msgs: CHAT.my })).catch(() => { chatNote.textContent = "Couldn't send right now. It will go when you're back online."; });
+}
+function chatOpen(on) {
+  CHAT.open = on; chatBox.hidden = !on;
+  if (on) { CHAT.seen = Date.now(); lsSet("neonChatSeen", String(CHAT.seen)); CHAT.unread = 0; chatDraw(); chatList.scrollTop = chatList.scrollHeight; if (typeof chatPoll === "function") chatPoll(); if (!chatIn.disabled) setTimeout(() => chatIn.focus(), 0); }
+  else chatIn.blur();
+}
+chatBtn.onclick = () => { audio(); sfx.click(); chatOpen(!CHAT.open); chatBtn.blur(); };
+$id("chatX").onclick = () => chatOpen(false);
+$id("chatForm").onsubmit = e => { e.preventDefault(); chatSend(chatIn.value); };
+chatIn.onkeydown = e => { if (e.key === "Escape") chatOpen(false); };
+/* NAME box: 2 to 12 letters, numbers or spaces, run through the word filter. */
+let nameThen = null;
+function openName(then) { nameThen = then || null; $id("nameIn").value = save.ini || ""; $id("nameErr").textContent = ""; $id("nameBox").hidden = false; setTimeout(() => $id("nameIn").focus(), 0); }
+function closeName() { $id("nameBox").hidden = true; $id("nameIn").blur(); }
+$id("nameNo").onclick = () => { closeName(); sfx.click(); };
+$id("nameIn").onkeydown = e => { if (e.key === "Escape") closeName(); };
+$id("nameForm").onsubmit = e => {
+  e.preventDefault(); const raw = $id("nameIn").value, s = validName(raw);
+  if (!s) { $id("nameErr").textContent = String(raw).replace(/[^A-Za-z0-9]/g, "").length < 2 ? "Use at least 2 letters or numbers." : "Please pick a different name."; sfx.no(); return; }
+  save.ini = s; store(); sfx.buy(); closeName();
+  const m = HOF.mine; if (m && m.i !== s && HOF.db && !HOF.readOnly) writeMine({ i: s, s: m.s, l: m.l, c: m.c, d: m.d, ds: m.ds, dl: m.dl, t: Date.now() });
+  if (CHAT.my.length && chatPut && !HOF.readOnly) Promise.resolve().then(() => chatPut({ n: s, msgs: CHAT.my })).catch(() => {});
+  if (CHAT.open) chatDraw();
+  const then = nameThen; nameThen = null; if (then) then();
+};
 
 /* ---------- PROCEDURAL WORLD: lairs, bubbles and obstacles are generated just beyond the right screen edge ---------- */
 function gen() {
@@ -795,6 +935,7 @@ addEventListener("blur", () => {                       // switching windows lets
 cv.addEventListener("contextmenu", e => e.preventDefault());
 const thrustKey = c => G.coop ? (c === "Space" || c === "KeyW" ? 1 : c === "ArrowUp" ? 2 : 0) : (c === "Space" || c === "KeyW" || c === "ArrowUp" ? 1 : 0);
 addEventListener("keydown", e => {
+  if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;   // typing in chat or the name box
   audio();
   if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
   if (helpKey(e) || iniKey(e) || draftKey(e)) return;               // the initials editor and the chip draft take the keyboard while open
@@ -820,7 +961,7 @@ addEventListener("keydown", e => {
   if (k === 1) input.k1 = true; else input.k2 = true;
   if (state === "CATAPULT" && e.code === "Space") { bird.x = ANCHOR.x; bird.y = ANCHOR.y; input.drag = false; takeOff(400, -340); }   // keyboard auto-launch
 });
-addEventListener("keyup", e => { const k = thrustKey(e.code); if (k === 1) input.k1 = false; else if (k === 2) input.k2 = false; });
+addEventListener("keyup", e => { if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return; const k = thrustKey(e.code); if (k === 1) input.k1 = false; else if (k === 2) input.k2 = false; });
 document.addEventListener("visibilitychange", () => { if (document.hidden) { store(); flushSave(); pause(); } });
 
 const chip = id => G.chips[id] || 0;                  // level of an installed OVERRIDE CHIP (0 = none)
@@ -2255,9 +2396,9 @@ function drawHof() {
     frr(124, y, 712, 26, 9, me ? "rgba(255,225,74,.32)" : k % 2 ? "rgba(255,255,255,.07)" : "rgba(255,255,255,.14)");
     if (medal) { fillC(150, y + 13, 11.5, INK); fillC(150, y + 13, 9.5, medal); }
     text(String(k + 1), 150, y + 18.5, 13, medal ? INK : "#fff");
-    text(r.i, 180, y + 20.5, 19, me ? "#ffe98a" : "#fff", "left", 1, 70);
+    text(r.i, 180, y + 20.5, 17, me ? "#ffe98a" : "#fff", "left", 1, 200);
     const tags = r.local ? (r.m ? "DAILY  " : "") + (r.c ? "2 PLAYERS  " : "") + r.d.slice(5).replace("-", "/") : (me ? "YOU  " : "") + (r.c ? "2 PLAYERS" : "");
-    small(tags, 252, y + 17.5, me ? "#ffe98a" : "#cfd6ff", "left", 10, 280);
+    small(tags, 392, y + 17.5, me ? "#ffe98a" : "#cfd6ff", "left", 10, 160);
     const armed = HOF.arm === r.id && performance.now() - HOF.armT < 3000;
     small(armed ? "TAP X AGAIN TO REMOVE" : "LEVEL " + r.l, 560, y + 17.5, armed ? "#ffb0b8" : "#cfd6ff", "left", 10, 170);
     text(String(r.s), 796, y + 20.5, 19, "#fff", "right", 1, 150);
@@ -2267,9 +2408,9 @@ function drawHof() {
     }
   });
   const st = T === 2 ? "YOUR 10 BEST RUNS ON THIS DEVICE" : HOF.err ? "OFFLINE: YOUR SCORES WILL POST WHEN YOU'RE BACK ONLINE"
-           : !HOF.uid ? "SIGN IN TO POST YOUR SCORES" : save.ini ? "YOUR BEST SCORES POST BY THEMSELVES AFTER EVERY RUN" : "PICK YOUR INITIALS TO JOIN THE BOARD";
+           : !HOF.uid ? "SIGN IN TO POST YOUR SCORES" : save.ini ? "YOUR BEST SCORES POST BY THEMSELVES AFTER EVERY RUN" : "PICK A NAME TO JOIN THE BOARD";
   small(st, 128, 430, "#d6e4ff", "left", 10, 470);
-  btn(616, 410, 220, 34, save.ini ? "INITIALS: " + save.ini : "SET INITIALS", () => openIni(null), GOLD, 16);
+  btn(616, 410, 220, 34, save.ini ? "NAME: " + save.ini : "PICK A NAME", () => openIni(null), GOLD, 16);
   btn(400, 464, 160, 34, "BACK", () => go("HOME"), ORANGE, 20);
 }
 function drawIni() {
@@ -2360,7 +2501,7 @@ const PURPLE = ["#dcb8ff", "#7b3fe0"], GOLD = ["#fff08a", "#e8960f"], TEAL = ["#
 function homeTicker() {
   const rk = hofRank();
   return ["PRESS SPACE OR CLICK PLAY", "NEW HERE? TAP CONTROLS TO SEE EVERY KEY", dailyBest() ? "TODAY'S DAILY BEST: " + dailyBest() : "A NEW DAILY MAP EVERY DAY",
-          rk ? "HALL OF FAME: " + rk : HOF.db ? "SET YOUR INITIALS IN THE HALL OF FAME" : "2 PLAYERS ON ONE KEYBOARD: W + UP ARROW",
+          rk ? "HALL OF FAME: " + rk : HOF.db ? "PICK A NAME IN THE HALL OF FAME" : "2 PLAYERS ON ONE KEYBOARD: W + UP ARROW",
           "TODAY'S MISSIONS: " + msDone() + " OF 3 DONE (SEE GOALS)"];
 }
 /* SHOP: jetpack, starting weapon and firing speed, plus a row of bird skins. */
@@ -2500,6 +2641,10 @@ function render() {
   if (INI) { btns = []; drawIni(); }                       // the initials editor sits on top of everything
   if (fadeT > 0) { ctx.fillStyle = "rgba(26,24,70," + (fadeT / .25 * .9).toFixed(2) + ")"; ctx.fillRect(0, 0, W, H); }
   cv.style.cursor = btns.some(b => inBox(mouse, b)) ? "pointer" : "default";
+  const showChat = !(flying() && !G.paused && !G.draft) && state !== "CATAPULT";   // chat stays out of the way during play
+  if (chatBtn.hidden === showChat) chatBtn.hidden = !showChat;
+  if (!showChat && CHAT.open) chatOpen(false);
+  const dot = CHAT.unread > 0; if (chatDot.hidden === dot) chatDot.hidden = !dot;
 }
 
 /* ---------- GAME LOOP: the next frame is booked first, so one bad frame can never stop the game ---------- */
